@@ -1,9 +1,14 @@
 package web
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -84,6 +89,17 @@ func TestHandleCoordinatorsWithDefaultsAndAssetHeaders(t *testing.T) {
 		t.Fatalf("unexpected servers override: %+v", p2["servers"])
 	}
 
+	// Coordinators response sets defensive headers
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("expected coordinators X-Content-Type-Options nosniff, got %q", got)
+	}
+	if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("expected coordinators Cross-Origin-Resource-Policy same-origin, got %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("expected coordinators Cache-Control no-store, got %q", got)
+	}
+
 	// HandleAssets sets security headers
 	assetReq := httptest.NewRequest(http.MethodGet, "/web/", nil)
 	assetRec := httptest.NewRecorder()
@@ -99,5 +115,121 @@ func TestHandleCoordinatorsWithDefaultsAndAssetHeaders(t *testing.T) {
 	}
 	if got := assetRec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
 		t.Fatalf("expected Referrer-Policy strict-origin-when-cross-origin, got %q", got)
+	}
+	if got := assetRec.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin-allow-popups" {
+		t.Fatalf("expected Cross-Origin-Opener-Policy same-origin-allow-popups, got %q", got)
+	}
+	if got := assetRec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Fatalf("expected Cross-Origin-Resource-Policy same-origin, got %q", got)
+	}
+	if got := assetRec.Header().Get("Permissions-Policy"); got != "camera=(), geolocation=(), microphone=()" {
+		t.Fatalf("expected Permissions-Policy restriction, got %q", got)
+	}
+	if got := assetRec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("expected Cache-Control no-cache, got %q", got)
+	}
+	if got := assetRec.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("expected Vary to contain Accept-Encoding, got %q", got)
+	}
+
+	csp := assetRec.Header().Get("Content-Security-Policy")
+	for _, forbidden := range []string{"'unsafe-inline'", "'unsafe-eval'"} {
+		if strings.Contains(csp, forbidden) {
+			t.Fatalf("CSP must not contain %s: %q", forbidden, csp)
+		}
+	}
+	for _, required := range []string{
+		"'wasm-unsafe-eval'",
+		"style-src 'self'",
+		"worker-src 'self'",
+		"object-src 'none'",
+		"base-uri 'none'",
+		"frame-ancestors 'none'",
+		"trusted-types sshcast-worker",
+		"require-trusted-types-for 'script'",
+	} {
+		if !strings.Contains(csp, required) {
+			t.Fatalf("CSP missing required directive %q: %q", required, csp)
+		}
+	}
+}
+
+func TestHandleAssetsGzipParityAndStrictCSPCompliance(t *testing.T) {
+	handler := HandleAssets("")
+	assets := []struct {
+		name        string
+		reqPath     string
+		contentType string
+	}{
+		{name: "index.html", reqPath: "/web/", contentType: "text/html"},
+		{name: "styles.css", reqPath: "/web/styles.css", contentType: "text/css"},
+		{name: "storage.js", reqPath: "/web/storage.js", contentType: "javascript"},
+		{name: "app.js", reqPath: "/web/app.js", contentType: "javascript"},
+		{name: "scrypt_worker.js", reqPath: "/web/scrypt_worker.js", contentType: "javascript"},
+		{name: "sshcast_wasm.wasm", reqPath: "/web/sshcast_wasm.wasm", contentType: "application/wasm"},
+	}
+
+	var indexHTML string
+	for _, asset := range assets {
+		rawReq := httptest.NewRequest(http.MethodGet, asset.reqPath, nil)
+		rawRec := httptest.NewRecorder()
+		handler(rawRec, rawReq)
+		if rawRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", asset.reqPath, rawRec.Code)
+		}
+		ct := rawRec.Header().Get("Content-Type")
+		if ct == "" || !strings.Contains(strings.ToLower(ct), asset.contentType) {
+			t.Fatalf("GET %s Content-Type = %q, want substring %q", asset.reqPath, ct, asset.contentType)
+		}
+		rawBytes := rawRec.Body.Bytes()
+		if len(rawBytes) == 0 {
+			t.Fatalf("GET %s returned empty body", asset.reqPath)
+		}
+		if asset.name == "index.html" {
+			indexHTML = string(rawBytes)
+		}
+
+		gzReq := httptest.NewRequest(http.MethodGet, asset.reqPath, nil)
+		gzReq.Header.Set("Accept-Encoding", "gzip, deflate, br")
+		gzRec := httptest.NewRecorder()
+		handler(gzRec, gzReq)
+		if gzRec.Code != http.StatusOK {
+			t.Fatalf("GET (gzip) %s status = %d", asset.reqPath, gzRec.Code)
+		}
+		if got := gzRec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("GET (gzip) %s Content-Encoding = %q, want gzip", asset.reqPath, got)
+		}
+		gzReader, err := gzip.NewReader(bytes.NewReader(gzRec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("gzip.NewReader(%s): %v", asset.name, err)
+		}
+		unpacked, err := io.ReadAll(gzReader)
+		_ = gzReader.Close()
+		if err != nil {
+			t.Fatalf("read gunzipped %s: %v", asset.name, err)
+		}
+		if !bytes.Equal(unpacked, rawBytes) {
+			t.Fatalf("gunzipped %s (%d bytes) does not match raw asset (%d bytes)", asset.name, len(unpacked), len(rawBytes))
+		}
+	}
+
+	lowerHTML := strings.ToLower(indexHTML)
+	if strings.Contains(lowerHTML, "<style") {
+		t.Fatalf("index.html must not contain <style> tags under strict CSP")
+	}
+	if regexp.MustCompile(`(?i)\bstyle\s*=`).MatchString(indexHTML) {
+		t.Fatalf("index.html must not contain inline style= attributes under strict CSP")
+	}
+	scriptTagRe := regexp.MustCompile(`(?is)<script\b([^>]*)>(.*?)</script>`)
+	matches := scriptTagRe.FindAllStringSubmatch(indexHTML, -1)
+	if len(matches) == 0 {
+		t.Fatalf("expected external <script> tags in index.html")
+	}
+	for _, m := range matches {
+		attrs := m[1]
+		body := strings.TrimSpace(m[2])
+		if !strings.Contains(strings.ToLower(attrs), "src=") || body != "" {
+			t.Fatalf("index.html must only use external <script src=...> tags with empty bodies, got: %q", m[0])
+		}
 	}
 }

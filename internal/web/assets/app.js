@@ -3,19 +3,34 @@
 (() => {
   "use strict";
 
-  const STORAGE_BUNDLE_KEY = "sshcast_wasm_bundle_v1";
-  const STORAGE_WS_URL_KEY = "sshcast_wasm_ws_url_v1";
   const DEFAULT_SWARM_DOMAIN = "sshcast.net";
+  const CERT_RENEW_POLL_MS = 30 * 60 * 1000;
+  const MAX_POLICY_TTL_MS = 15 * 60 * 1000;
+
+  const vaultStore = window.SshcastVaultStore.create();
+  const workerUrlPolicy = window.trustedTypes
+    ? window.trustedTypes.createPolicy("sshcast-worker", {
+        createScriptURL(url) {
+          if (url === "./scrypt_worker.js") return url;
+          throw new TypeError(`Blocked untrusted worker URL: ${url}`);
+        },
+      })
+    : null;
 
   let wasmEngine = null;
   let ws = null;
   let wsConnected = false;
   let wsAuthenticated = false;
   let manualDisconnect = false;
+  let wantConnected = false;
+  let pausedByOtherTab = false;
+  let isRestoringState = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let heartbeatTimer = null;
   let policyCleanupTimer = null;
+  let certRenewInterval = null;
+  let persistDebounceTimer = null;
   let lastInputEpochMs = Date.now();
 
   let currentBundleInfo = null;
@@ -43,6 +58,18 @@
   let lastMintedCommand = "";
 
   const $ = (id) => document.getElementById(id);
+
+  function randomBytesB64(len) {
+    const buf = new Uint8Array(len);
+    crypto.getRandomValues(buf);
+    return uint8ArrayToB64(buf);
+  }
+
+  const tabInstanceId = randomBytesB64(12);
+  const syncChannel =
+    typeof BroadcastChannel !== "undefined"
+      ? new BroadcastChannel("sshcast_workstation_sync_v1")
+      : null;
 
   function logEvent(level, msg) {
     const container = $("event-log");
@@ -73,12 +100,6 @@
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
     }
     return btoa(bin);
-  }
-
-  function randomBytesB64(len) {
-    const buf = new Uint8Array(len);
-    crypto.getRandomValues(buf);
-    return uint8ArrayToB64(buf);
   }
 
   function sleepMs(ms) {
@@ -162,7 +183,9 @@
         ex.sshcast_wasm_free(ptr, reqBytes.length);
         const resPtr = ex.sshcast_wasm_result_ptr();
         const resBytes = new Uint8Array(ex.memory.buffer, resPtr, resLen);
-        return JSON.parse(decoder.decode(resBytes));
+        const parsed = JSON.parse(decoder.decode(resBytes));
+        resBytes.fill(0);
+        return parsed;
       },
     };
   }
@@ -178,7 +201,10 @@
         p,
       });
     }
-    const worker = new Worker("./scrypt_worker.js");
+    const workerUrl = workerUrlPolicy
+      ? workerUrlPolicy.createScriptURL("./scrypt_worker.js")
+      : "./scrypt_worker.js";
+    const worker = new Worker(workerUrl);
     try {
       return await new Promise((resolve, reject) => {
         worker.onmessage = (ev) => {
@@ -210,8 +236,14 @@
       badge.textContent = `Engine: ${eng.type}`;
       badge.className = "badge badge-ok";
       logEvent("info", `Initialized WebAssembly engine: ${eng.type}`);
-      restoreSavedState();
+      const restored = await restoreSavedState();
       await bootstrapDiscovery();
+      if (restored && restored.shouldConnect && !pausedByOtherTab) {
+        if (currentOperatorUrl() && certNeedsRenewal(currentBundleInfo)) {
+          await maybeRenewUserCert(false);
+        }
+        connectWebSocket();
+      }
     } catch (err) {
       badge.textContent = "WASM Load Failed";
       badge.className = "badge badge-err";
@@ -242,13 +274,20 @@
 
   async function bootstrapDiscovery() {
     try {
-      let data = await fetchCoordinators("");
+      const savedDomain = $("enroll-domain-input").value.trim();
+      const bundleDomain =
+        currentBundleInfo &&
+        Array.isArray(currentBundleInfo.dns_domains) &&
+        currentBundleInfo.dns_domains.length > 0
+          ? currentBundleInfo.dns_domains[0]
+          : "";
+      let data = await fetchCoordinators(bundleDomain || savedDomain || "");
       if (data && data.default_domain) {
         discoveredDefaultDomain = data.default_domain;
       }
       if (
         (!data || (!data.operator_url && (!Array.isArray(data.servers) || data.servers.length === 0))) &&
-        !$("enroll-domain-input").value.trim()
+        !savedDomain
       ) {
         data = await fetchCoordinators(DEFAULT_SWARM_DOMAIN);
       }
@@ -315,24 +354,354 @@
     return { operatorUrl: opUrl, servers };
   }
 
-  function restoreSavedState() {
-    const defaultWs = defaultWsUrlFromLocation();
-    if (defaultWs && !$("ws-url-input").value) {
-      $("ws-url-input").value = defaultWs;
+  function updateStorageStatusUI() {
+    const status = vaultStore.getStatus();
+    const headerBadge = $("storage-status-badge");
+    const detailBadge = $("persistence-detail-badge");
+    const select = $("persistence-mode-select");
+    const help = $("persistence-help-text");
+
+    if (!status.available) {
+      if (select) {
+        select.value = "memory";
+        select.disabled = true;
+      }
+      if (headerBadge) {
+        headerBadge.textContent = "Vault: Unavailable";
+        headerBadge.className = "badge badge-warn";
+      }
+      if (detailBadge) {
+        detailBadge.textContent = "Memory Only (Insecure Context)";
+        detailBadge.className = "badge badge-warn";
+      }
+      if (help) {
+        help.textContent = `${status.reason}. Secrets stay in WASM memory only and clear on reload.`;
+      }
+      return;
+    }
+
+    if (select) {
+      select.disabled = false;
+      select.value = status.mode;
+    }
+
+    const savedTime = status.lastSavedAtMs
+      ? new Date(status.lastSavedAtMs).toLocaleTimeString()
+      : "";
+
+    if (status.mode === "persistent") {
+      if (headerBadge) {
+        headerBadge.textContent = savedTime ? "Vault: Encrypted" : "Vault: Ready";
+        headerBadge.className = savedTime ? "badge badge-ok" : "badge badge-neutral";
+      }
+      if (detailBadge) {
+        detailBadge.textContent = savedTime
+          ? `Encrypted (Saved ${savedTime})`
+          : "Encrypted IndexedDB";
+        detailBadge.className = savedTime ? "badge badge-ok" : "badge badge-neutral";
+      }
+      if (help) {
+        help.textContent =
+          "Encrypted with AES-256-GCM using a non-extractable WebCrypto key stored in IndexedDB. Survives reloads and browser restarts.";
+      }
+    } else if (status.mode === "tab") {
+      if (headerBadge) {
+        headerBadge.textContent = "Vault: Tab-Only";
+        headerBadge.className = "badge badge-warn";
+      }
+      if (detailBadge) {
+        detailBadge.textContent = savedTime
+          ? `Tab-Only (Saved ${savedTime})`
+          : "Tab-Only AES-GCM";
+        detailBadge.className = "badge badge-warn";
+      }
+      if (help) {
+        help.textContent =
+          "Double-encrypted in sessionStorage. Survives F5 reloads in this tab and wipes automatically when the tab closes.";
+      }
+    } else {
+      if (headerBadge) {
+        headerBadge.textContent = "Vault: Ephemeral";
+        headerBadge.className = "badge badge-neutral";
+      }
+      if (detailBadge) {
+        detailBadge.textContent = "Memory Only";
+        detailBadge.className = "badge badge-neutral";
+      }
+      if (help) {
+        help.textContent =
+          "Persistence disabled. Identity, keys, and settings stay in WASM memory only and wipe on reload.";
+      }
+    }
+  }
+
+  function hasMeaningfulState() {
+    if (currentBundleInfo || heldKeys.length > 0 || approvalPolicies.length > 0) {
+      return true;
+    }
+    if (wasmEngine) {
+      const id = wasmEngine.call({ op: "get_identity_status" });
+      if (id && (id.has_bundle || id.has_user_root_key)) {
+        return true;
+      }
+    }
+    return Boolean($("enroll-operator-input").value.trim());
+  }
+
+  function buildPersistSnapshot() {
+    const exported = wasmEngine
+      ? wasmEngine.call({ op: "export_workstation_state" })
+      : { ok: false };
+    const now = Date.now();
+    return {
+      version: 1,
+      savedAtMs: now,
+      wasm: exported.ok && exported.state ? exported.state : { schema_version: 1, ssh_keys_pem: [] },
+      connection: {
+        wsUrl: $("ws-url-input").value.trim(),
+        wantConnected: Boolean(wantConnected),
+        operatorUrlOverride: $("enroll-operator-input").value.trim(),
+        discoveredOperatorUrl,
+        swarmDomain: $("enroll-domain-input").value.trim(),
+        workstationName: $("enroll-node-input").value.trim(),
+      },
+      preferences: {
+        forceActive: $("force-active-chk").checked,
+        soundAlert: $("sound-alert-chk").checked,
+        genKeyComment: $("gen-key-comment-input").value.trim(),
+        manualDetailsOpen: Boolean($("manual-bundle-details").open),
+      },
+      policies: {
+        userId: currentBundleInfo ? currentBundleInfo.user_id : "",
+        items: approvalPolicies
+          .filter((p) => p.expiresAtMs > now)
+          .map((p) => ({
+            id: p.id,
+            host: p.host,
+            tool: p.tool,
+            expiresAtMs: p.expiresAtMs,
+          })),
+      },
+    };
+  }
+
+  function persistSnapshotNow() {
+    if (!wasmEngine || isRestoringState || pausedByOtherTab) {
+      return Promise.resolve();
+    }
+    if (!vaultStore.isAvailable() || vaultStore.getMode() === "memory") {
+      updateStorageStatusUI();
+      return Promise.resolve();
+    }
+    const snap = buildPersistSnapshot();
+    return vaultStore
+      .save(snap)
+      .then(() => {
+        updateStorageStatusUI();
+      })
+      .catch((err) => {
+        logEvent("warn", `Failed to persist encrypted browser vault: ${err.message || err}`);
+      });
+  }
+
+  function schedulePersistState(immediate) {
+    if (!wasmEngine || isRestoringState || pausedByOtherTab) return;
+    if (persistDebounceTimer) {
+      clearTimeout(persistDebounceTimer);
+      persistDebounceTimer = null;
+    }
+    if (!vaultStore.isAvailable() || vaultStore.getMode() === "memory") {
+      updateStorageStatusUI();
+      return;
+    }
+    if (immediate) {
+      persistSnapshotNow();
+      return;
+    }
+    persistDebounceTimer = setTimeout(() => {
+      persistDebounceTimer = null;
+      persistSnapshotNow();
+    }, 150);
+  }
+
+  function broadcastClaimActive() {
+    if (
+      !syncChannel ||
+      vaultStore.getMode() !== "persistent" ||
+      !currentBundleInfo ||
+      !currentBundleInfo.node_id
+    ) {
+      return;
     }
     try {
-      const savedBundle = sessionStorage.getItem(STORAGE_BUNDLE_KEY) || localStorage.getItem(STORAGE_BUNDLE_KEY);
-      const savedWs = sessionStorage.getItem(STORAGE_WS_URL_KEY) || localStorage.getItem(STORAGE_WS_URL_KEY);
-      if (savedBundle) {
-        $("bundle-input").value = savedBundle;
-        $("remember-session-chk").checked = true;
-        applyBundle(savedBundle, false);
-      }
-      if (savedWs) {
-        $("ws-url-input").value = savedWs;
-      }
+      syncChannel.postMessage({
+        type: "claim_active",
+        sender: tabInstanceId,
+        nodeId: currentBundleInfo.node_id,
+        userId: currentBundleInfo.user_id,
+      });
     } catch (_) {}
-    updateIdentityUI();
+  }
+
+  async function restoreSavedState() {
+    isRestoringState = true;
+    let shouldConnect = false;
+    let migratedLegacy = false;
+    try {
+      const defaultWs = defaultWsUrlFromLocation();
+      if (defaultWs && !$("ws-url-input").value) {
+        $("ws-url-input").value = defaultWs;
+      }
+      updateStorageStatusUI();
+
+      const loaded = await vaultStore.load();
+      if (!loaded.ok) {
+        if (loaded.corrupted) {
+          logEvent(
+            "warn",
+            `Cleared unreadable encrypted browser vault: ${loaded.error || "decryption failed"}`
+          );
+        }
+        updateStorageStatusUI();
+        updateIdentityUI();
+        return { shouldConnect: false };
+      }
+
+      if (loaded.legacy && loaded.legacy.bundle) {
+        if (loaded.legacy.wsUrl) {
+          $("ws-url-input").value = loaded.legacy.wsUrl;
+        }
+        $("bundle-input").value = loaded.legacy.bundle;
+        if (applyBundle(loaded.legacy.bundle, false)) {
+          wantConnected = true;
+          shouldConnect = true;
+          migratedLegacy = true;
+        }
+      } else if (!loaded.state) {
+        updateStorageStatusUI();
+        updateIdentityUI();
+      } else {
+        const st = loaded.state;
+        const prefs = st.preferences || {};
+        if (typeof prefs.forceActive === "boolean") {
+          $("force-active-chk").checked = prefs.forceActive;
+        }
+        if (typeof prefs.soundAlert === "boolean") {
+          $("sound-alert-chk").checked = prefs.soundAlert;
+        }
+        if (typeof prefs.genKeyComment === "string" && prefs.genKeyComment.trim()) {
+          $("gen-key-comment-input").value = prefs.genKeyComment.trim();
+        }
+        if (typeof prefs.manualDetailsOpen === "boolean") {
+          $("manual-bundle-details").open = prefs.manualDetailsOpen;
+        }
+
+        const conn = st.connection || {};
+        if (typeof conn.wsUrl === "string" && conn.wsUrl.trim()) {
+          $("ws-url-input").value = conn.wsUrl.trim();
+        }
+        if (typeof conn.operatorUrlOverride === "string") {
+          $("enroll-operator-input").value = conn.operatorUrlOverride;
+        }
+        if (typeof conn.discoveredOperatorUrl === "string" && conn.discoveredOperatorUrl.trim()) {
+          discoveredOperatorUrl = normalizeHttpUrl(conn.discoveredOperatorUrl);
+          if (discoveredOperatorUrl) {
+            $("enroll-operator-input").placeholder = discoveredOperatorUrl;
+          }
+        }
+        if (typeof conn.swarmDomain === "string" && conn.swarmDomain.trim()) {
+          $("enroll-domain-input").value = conn.swarmDomain.trim();
+        }
+        if (typeof conn.workstationName === "string" && conn.workstationName.trim()) {
+          $("enroll-node-input").value = conn.workstationName.trim();
+        }
+        wantConnected = Boolean(conn.wantConnected);
+
+        const imp = wasmEngine.call({
+          op: "import_workstation_state",
+          state: st.wasm || {},
+          now_unix_sec: Math.floor(Date.now() / 1000),
+        });
+        if (!imp.ok) {
+          logEvent("error", `Failed to restore encrypted workstation vault: ${imp.error || "invalid state"}`);
+          await vaultStore.clearVaultOnly();
+          updateStorageStatusUI();
+          updateIdentityUI();
+          return { shouldConnect: false };
+        }
+
+        if (Array.isArray(imp.key_errors)) {
+          for (const kErr of imp.key_errors) {
+            logEvent("warn", `Skipped unreadable saved SSH key (${kErr})`);
+          }
+        }
+
+        // Restore SSH agent keys into WASM BEFORE connecting WebSocket so initial Status advertises them.
+        refreshKeysUI();
+
+        if (imp.has_bundle && imp.bundle) {
+          currentBundleInfo = imp.bundle;
+          $("bundle-input").value = imp.bundle.bundle_str || "";
+          updateBundleStatusText();
+          if (!$("ws-url-input").value.trim()) {
+            $("ws-url-input").value = defaultWsUrlFromLocation() || imp.bundle.ws_url || "";
+          }
+          shouldConnect = wantConnected;
+        } else {
+          currentBundleInfo = null;
+          wantConnected = false;
+        }
+
+        const now = Date.now();
+        const savedPolicies = st.policies || {};
+        if (
+          currentBundleInfo &&
+          savedPolicies.userId &&
+          savedPolicies.userId === currentBundleInfo.user_id &&
+          Array.isArray(savedPolicies.items)
+        ) {
+          approvalPolicies = savedPolicies.items
+            .filter(
+              (p) =>
+                p &&
+                typeof p.host === "string" &&
+                typeof p.tool === "string" &&
+                Number.isFinite(p.expiresAtMs) &&
+                p.expiresAtMs > now
+            )
+            .map((p) => ({
+              id: typeof p.id === "string" ? p.id : `${now}-${Math.random().toString(36).slice(2, 7)}`,
+              host: p.host,
+              tool: p.tool,
+              expiresAtMs: Math.min(p.expiresAtMs, now + MAX_POLICY_TTL_MS),
+            }));
+        } else {
+          approvalPolicies = [];
+        }
+        renderPoliciesUI();
+        updateIdentityUI();
+        updateStorageStatusUI();
+
+        const nodeLabel = currentBundleInfo ? currentBundleInfo.node_id : "(none)";
+        logEvent(
+          "ok",
+          `Restored workstation state from encrypted ${loaded.source} vault (node="${nodeLabel}", root key: ${imp.has_user_root_key ? "loaded" : "none"}, ${heldKeys.length} SSH key(s), ${approvalPolicies.length} active policy rule(s)).`
+        );
+      }
+    } catch (err) {
+      logEvent("warn", `Failed to restore saved vault: ${err.message || err}`);
+      return { shouldConnect: false };
+    } finally {
+      isRestoringState = false;
+    }
+
+    if (migratedLegacy && currentBundleInfo) {
+      await persistSnapshotNow();
+      vaultStore.clearLegacyKeys();
+      updateStorageStatusUI();
+      logEvent("ok", "Migrated legacy saved bundle into encrypted browser vault.");
+    }
+    return { shouldConnect };
   }
 
   function certNeedsRenewal(info) {
@@ -396,12 +765,8 @@
       if (upd.updated_bundle_str) {
         currentBundleInfo.bundle_str = upd.updated_bundle_str;
         $("bundle-input").value = upd.updated_bundle_str;
-        if ($("remember-session-chk").checked) {
-          try {
-            sessionStorage.setItem(STORAGE_BUNDLE_KEY, upd.updated_bundle_str);
-          } catch (_) {}
-        }
       }
+      schedulePersistState(true);
       updateBundleStatusText();
       logEvent("ok", `Renewed short-lived UserCert from ${opUrl}`);
       return true;
@@ -429,8 +794,35 @@
     $("bundle-status").className = res.user_cert_expired ? "status-text text-warn" : "status-text text-ok";
   }
 
+  function updateQuickConnButtons() {
+    const connBtn = $("btn-quick-connect");
+    const discBtn = $("btn-quick-disconnect");
+    if (!connBtn || !discBtn) return;
+    if (!currentBundleInfo) {
+      connBtn.classList.add("hidden");
+      discBtn.classList.add("hidden");
+      return;
+    }
+    const activeConn = Boolean(
+      wsConnected || reconnectTimer || (ws && ws.readyState === WebSocket.CONNECTING)
+    );
+    if (activeConn) {
+      connBtn.classList.add("hidden");
+      discBtn.classList.remove("hidden");
+    } else {
+      connBtn.textContent = pausedByOtherTab ? "Take Over Connection" : "Connect";
+      connBtn.classList.remove("hidden");
+      discBtn.classList.add("hidden");
+    }
+  }
+
   function applyLoadedBundleResult(res, connectAfter) {
+    const previousUserId = currentBundleInfo ? currentBundleInfo.user_id : "";
     currentBundleInfo = res;
+    if (previousUserId && res.user_id && previousUserId !== res.user_id) {
+      approvalPolicies = [];
+      renderPoliciesUI();
+    }
     if (res.operator_url) {
       const normOp = normalizeHttpUrl(res.operator_url);
       if (normOp) {
@@ -454,8 +846,13 @@
       const dom = res.dns_domains[0];
       fetchCoordinators(dom)
         .then(async (data) => {
+          let changed = false;
           if (data && data.operator_url) {
-            discoveredOperatorUrl = normalizeHttpUrl(data.operator_url);
+            const normOp = normalizeHttpUrl(data.operator_url);
+            if (normOp && normOp !== discoveredOperatorUrl) {
+              discoveredOperatorUrl = normOp;
+              changed = true;
+            }
             $("enroll-operator-input").placeholder = discoveredOperatorUrl;
           }
           if (data && Array.isArray(data.servers) && data.servers.length > 0) {
@@ -468,10 +865,14 @@
               );
               if (!$("ws-url-input").value.trim()) {
                 $("ws-url-input").value = wsUrl;
+                changed = true;
               }
             }
           }
           updateIdentityUI();
+          if (changed) {
+            schedulePersistState(true);
+          }
           if (currentOperatorUrl() && certNeedsRenewal(currentBundleInfo)) {
             await maybeRenewUserCert(false);
           }
@@ -481,13 +882,11 @@
       maybeRenewUserCert(false);
     }
 
-    // Never persist user root keys (.rk_ or scu1_) to Web Storage — only stripped node sc1_ bundles.
-    if ($("remember-session-chk").checked && cleanBundle && !cleanBundle.includes(".rk_")) {
-      try {
-        sessionStorage.setItem(STORAGE_BUNDLE_KEY, cleanBundle);
-        sessionStorage.setItem(STORAGE_WS_URL_KEY, $("ws-url-input").value.trim());
-      } catch (_) {}
+    if (connectAfter) {
+      wantConnected = true;
+      pausedByOtherTab = false;
     }
+    schedulePersistState(true);
 
     logEvent(
       "info",
@@ -532,7 +931,10 @@
 
     const hasBundle = Boolean(status.has_bundle);
     const hasRk = Boolean(status.has_user_root_key);
+    const hasKeys = heldKeys.length > 0;
     const opUrl = currentOperatorUrl();
+    const persistMode = vaultStore.getMode();
+    const canPersist = vaultStore.isAvailable() && persistMode !== "memory";
 
     const badge = $("root-key-badge");
     const summaryBox = $("identity-summary-box");
@@ -540,15 +942,20 @@
 
     if (hasBundle || hasRk) {
       summaryBox.classList.remove("hidden");
-      signOutBtn.classList.remove("hidden");
       $("id-user-id").textContent = status.user_id || "-";
       $("id-user-pubkey").textContent = status.user_pubkey_token || "-";
       $("id-node-id").textContent = status.node_id || "(not enrolled)";
+      let rkStateLabel = "Loaded in WASM Memory (Ephemeral — clears on reload)";
+      if (canPersist && persistMode === "persistent") {
+        rkStateLabel = "Loaded (Encrypted in IndexedDB)";
+      } else if (canPersist && persistMode === "tab") {
+        rkStateLabel = "Loaded (Tab-Only Encrypted Storage)";
+      }
       $("id-root-key-state").textContent = hasRk
-        ? "Loaded in WASM Memory (Ephemeral — clears on reload)"
+        ? rkStateLabel
         : "Not Loaded (Node-Only Mode)";
       if (hasRk) {
-        badge.textContent = "Root Key in Memory";
+        badge.textContent = canPersist ? "Root Key Loaded" : "Root Key in Memory";
         badge.className = "badge badge-ok";
       } else {
         badge.textContent = "Node-Only Mode";
@@ -556,10 +963,11 @@
       }
     } else {
       summaryBox.classList.add("hidden");
-      signOutBtn.classList.add("hidden");
       badge.textContent = "Not Signed In";
       badge.className = "badge badge-neutral";
     }
+    signOutBtn.classList.toggle("hidden", !(hasBundle || hasRk || hasKeys));
+    updateQuickConnButtons();
 
     $("btn-export-root-key").disabled = !hasRk;
     $("btn-mint-bundle").disabled = !hasRk;
@@ -1589,9 +1997,15 @@
       return;
     }
     $("root-key-import-input").value = "";
-    $("root-key-status").textContent = `Loaded root key for ${res.user_id} in WASM memory (not saved to Web Storage).`;
+    const mode = vaultStore.getMode();
+    const persistedNote =
+      vaultStore.isAvailable() && mode !== "memory"
+        ? `and sealed in encrypted ${mode} storage`
+        : "in WASM memory only";
+    $("root-key-status").textContent = `Loaded root key for ${res.user_id} (${persistedNote}).`;
     $("root-key-status").className = "status-text text-ok";
-    logEvent("ok", `Imported scu1_ root key for ${res.user_id} into WASM memory`);
+    logEvent("ok", `Imported scu1_ root key for ${res.user_id}`);
+    schedulePersistState(true);
     updateIdentityUI();
   }
 
@@ -1607,28 +2021,72 @@
     $("dialog-export-root-key").showModal();
   }
 
-  function signOutAndClearMemory() {
-    disconnectWebSocket();
-    cancelActiveEnrollment("");
+  async function signOutAndClearMemory(opts) {
+    const fromOtherTab = Boolean(opts && opts.fromOtherTab);
+    if (persistDebounceTimer) {
+      clearTimeout(persistDebounceTimer);
+      persistDebounceTimer = null;
+    }
+    pausedByOtherTab = false;
+    wantConnected = false;
+    disconnectWebSocket({
+      preserveWantConnected: true,
+      reason: fromOtherTab ? "Signed out in another tab" : "Signed out",
+    });
+    await cancelActiveEnrollment("");
+    syncPairingApproverListener(null, "");
+    hidePairingRequiredUI();
+
     currentBundleInfo = null;
+    heldKeys = [];
+    approvalPolicies = [];
+    pendingQueue = [];
+    activePromptReq = null;
+    zellijHosts = [];
+    lastMintedBundle = "";
+    lastMintedCommand = "";
+
     $("bundle-input").value = "";
     $("root-key-import-input").value = "";
+    $("ssh-key-pem-input").value = "";
+    $("ssh-key-passphrase-input").value = "";
     $("root-key-status").textContent = "";
     $("bundle-status").textContent = "";
     $("vault-action-status").textContent = "";
+    $("key-add-status").textContent = "";
+    $("mint-status").textContent = "";
+    $("gen-key-pub-line").textContent = "";
+    $("gen-key-output").classList.add("hidden");
     $("mint-output-box").classList.add("hidden");
+    $("sign-approval-card").classList.add("hidden");
+    $("sign-idle-box").classList.remove("hidden");
     setEnrollProgressUI(false, "", "", "");
-    try {
-      sessionStorage.removeItem(STORAGE_BUNDLE_KEY);
-      sessionStorage.removeItem(STORAGE_WS_URL_KEY);
-      localStorage.removeItem(STORAGE_BUNDLE_KEY);
-      localStorage.removeItem(STORAGE_WS_URL_KEY);
-    } catch (_) {}
+
     if (wasmEngine) {
-      wasmEngine.call({ op: "clear_identity" });
+      wasmEngine.call({ op: "clear_identity", clear_keys: true });
     }
+    refreshKeysUI();
+    renderPoliciesUI();
+    updatePendingBadge();
+    renderZellijHosts();
+
+    if (!fromOtherTab) {
+      await vaultStore.wipeAll();
+      if (vaultStore.getMode() === "persistent" && syncChannel) {
+        try {
+          syncChannel.postMessage({ type: "sign_out", sender: tabInstanceId });
+        } catch (_) {}
+      }
+    }
+
     updateIdentityUI();
-    logEvent("info", "Signed out and cleared identity + root key from WASM memory and browser storage.");
+    updateStorageStatusUI();
+    logEvent(
+      "info",
+      fromOtherTab
+        ? "Signed out and cleared local session (triggered by another tab)."
+        : "Signed out and wiped identity, SSH keys, policies, and encrypted browser vault."
+    );
   }
 
   // =========================================================================
@@ -1644,6 +2102,9 @@
     } else if (state === "connecting") {
       badge.textContent = "Connecting...";
       badge.className = "badge badge-warn";
+    } else if (state === "paused") {
+      badge.textContent = "Paused (Other Tab)";
+      badge.className = "badge badge-warn";
     } else {
       badge.textContent = "Disconnected";
       badge.className = "badge badge-neutral";
@@ -1651,6 +2112,7 @@
     if (sub && detail !== undefined) {
       sub.textContent = detail;
     }
+    updateQuickConnButtons();
   }
 
   function sendFrameB64(frameB64) {
@@ -1698,6 +2160,11 @@
     }
 
     manualDisconnect = false;
+    wantConnected = true;
+    pausedByOtherTab = false;
+    broadcastClaimActive();
+    schedulePersistState(true);
+
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1803,8 +2270,16 @@
     }, delayMs);
   }
 
-  function disconnectWebSocket() {
+  function disconnectWebSocket(opts) {
+    const preserveWantConnected = Boolean(opts && opts.preserveWantConnected);
+    const reason = (opts && opts.reason) || "Disconnected by user";
+    const badgeState = (opts && opts.badgeState) || "disconnected";
     manualDisconnect = true;
+    wsConnected = false;
+    wsAuthenticated = false;
+    if (!preserveWantConnected) {
+      wantConnected = false;
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -1815,12 +2290,16 @@
     }
     if (ws) {
       try {
+        ws.onclose = null;
         ws.close();
       } catch (_) {}
       ws = null;
     }
-    updateConnBadge("disconnected", "Disconnected by user");
-    logEvent("info", "Disconnected from coordinator.");
+    updateConnBadge(badgeState, reason);
+    if (!preserveWantConnected) {
+      schedulePersistState(true);
+      logEvent("info", "Disconnected from coordinator.");
+    }
   }
 
   function handleServerFrame(decoded) {
@@ -2033,7 +2512,7 @@
   }
 
   function addApprovalPolicy(host, tool) {
-    const expiresAtMs = Date.now() + 15 * 60 * 1000;
+    const expiresAtMs = Date.now() + MAX_POLICY_TTL_MS;
     approvalPolicies = approvalPolicies.filter(
       (p) => !(p.host === host && p.tool === tool)
     );
@@ -2044,6 +2523,7 @@
       expiresAtMs,
     });
     renderPoliciesUI();
+    schedulePersistState(true);
     logEvent(
       "info",
       `Added 15-minute auto-approve rule: tool="${tool}" on host="${host}"`
@@ -2052,7 +2532,12 @@
 
   function matchesApprovalPolicy(req) {
     const now = Date.now();
+    const prevLen = approvalPolicies.length;
     approvalPolicies = approvalPolicies.filter((p) => p.expiresAtMs > now);
+    if (approvalPolicies.length !== prevLen) {
+      renderPoliciesUI();
+      schedulePersistState(true);
+    }
     for (const p of approvalPolicies) {
       if (
         p.host === req.verified_node_id &&
@@ -2108,6 +2593,7 @@
       revokeBtn.addEventListener("click", () => {
         approvalPolicies = approvalPolicies.filter((item) => item.id !== p.id);
         renderPoliciesUI();
+        schedulePersistState(true);
       });
       tdAct.appendChild(revokeBtn);
 
@@ -2154,8 +2640,7 @@
 
         const tdAct = document.createElement("td");
         const actRow = document.createElement("div");
-        actRow.className = "row";
-        actRow.style.marginTop = "0";
+        actRow.className = "row mt-0";
 
         if (k.authorized_key_line) {
           const copyBtn = document.createElement("button");
@@ -2176,7 +2661,9 @@
           wasmEngine.call({ op: "remove_ssh_key", fingerprint_sha256: k.fingerprint_sha256 });
           logEvent("info", `Removed SSH key ${k.fingerprint_sha256} from WASM agent.`);
           refreshKeysUI();
+          updateIdentityUI();
           sendStatusFrame();
+          schedulePersistState(true);
         });
         actRow.appendChild(rmBtn);
         tdAct.appendChild(actRow);
@@ -2193,28 +2680,30 @@
 
   function generateEphemeralSshKey() {
     if (!wasmEngine) return;
-    const comment = $("gen-key-comment-input").value.trim() || "browser-ephemeral";
+    const comment = $("gen-key-comment-input").value.trim() || "browser-workstation";
     const res = wasmEngine.call({
       op: "generate_ssh_key",
       seed_b64: randomBytesB64(32),
       comment,
     });
     if (!res.ok || !res.added_key) {
-      $("key-add-status").textContent = res.error || "Failed to generate ephemeral SSH key";
+      $("key-add-status").textContent = res.error || "Failed to generate SSH key";
       $("key-add-status").className = "status-text text-err";
       return;
     }
     const k = res.added_key;
     $("gen-key-pub-line").textContent = k.authorized_key_line || "";
     $("gen-key-output").classList.remove("hidden");
-    $("key-add-status").textContent = `Generated ephemeral ${k.key_type} ${k.fingerprint_sha256} (${k.comment})`;
+    $("key-add-status").textContent = `Generated ${k.key_type} ${k.fingerprint_sha256} (${k.comment})`;
     $("key-add-status").className = "status-text text-ok";
     logEvent(
       "ok",
-      `Generated ephemeral SSH key in WASM memory: ${k.fingerprint_sha256} (${k.comment})`
+      `Generated SSH key in WASM agent: ${k.fingerprint_sha256} (${k.comment})`
     );
     refreshKeysUI();
+    updateIdentityUI();
     sendStatusFrame();
+    schedulePersistState(true);
   }
 
   function addKeyFromPemInput() {
@@ -2251,7 +2740,9 @@
       `Loaded SSH private key into WASM agent: ${k.fingerprint_sha256} (${k.comment || "no comment"})`
     );
     refreshKeysUI();
+    updateIdentityUI();
     sendStatusFrame();
+    schedulePersistState(true);
   }
 
   function renderZellijHosts() {
@@ -2292,8 +2783,7 @@
       } else {
         for (const s of sessions) {
           const sb = document.createElement("span");
-          sb.className = `badge ${s.exited ? "badge-neutral" : "badge-ok"}`;
-          sb.style.marginRight = "4px";
+          sb.className = `badge session-badge ${s.exited ? "badge-neutral" : "badge-ok"}`;
           sb.textContent = s.created_info ? `${s.name} (${s.created_info})` : s.name;
           tdSess.appendChild(sb);
         }
@@ -2385,12 +2875,39 @@
       disconnectWebSocket();
     });
 
-    $("btn-clear-storage").addEventListener("click", () => {
-      sessionStorage.removeItem(STORAGE_BUNDLE_KEY);
-      sessionStorage.removeItem(STORAGE_WS_URL_KEY);
-      localStorage.removeItem(STORAGE_BUNDLE_KEY);
-      localStorage.removeItem(STORAGE_WS_URL_KEY);
-      logEvent("info", "Cleared saved enrollment bundle from browser storage.");
+    $("btn-quick-connect").addEventListener("click", () => {
+      connectWebSocket();
+    });
+
+    $("btn-quick-disconnect").addEventListener("click", () => {
+      disconnectWebSocket();
+    });
+
+    $("btn-clear-storage").addEventListener("click", async () => {
+      await vaultStore.clearVaultOnly();
+      updateStorageStatusUI();
+      logEvent("info", "Cleared encrypted vault from browser storage (in-memory state unchanged).");
+    });
+
+    $("persistence-mode-select").addEventListener("change", async (ev) => {
+      const nextMode = ev.target.value;
+      const prevMode = vaultStore.getMode();
+      if (persistDebounceTimer) {
+        clearTimeout(persistDebounceTimer);
+        persistDebounceTimer = null;
+      }
+      try {
+        const snap =
+          nextMode !== "memory" && hasMeaningfulState() ? buildPersistSnapshot() : null;
+        await vaultStore.setMode(nextMode, snap);
+        updateStorageStatusUI();
+        updateIdentityUI();
+        logEvent("info", `Switched browser persistence mode to '${nextMode}'.`);
+      } catch (err) {
+        ev.target.value = prevMode;
+        updateStorageStatusUI();
+        logEvent("error", `Failed to switch persistence mode: ${err.message || err}`);
+      }
     });
 
     $("btn-import-root-key").addEventListener("click", () => {
@@ -2443,11 +2960,33 @@
 
     $("enroll-operator-input").addEventListener("change", () => {
       updateIdentityUI();
+      schedulePersistState(true);
+    });
+
+    for (const id of [
+      "enroll-node-input",
+      "enroll-domain-input",
+      "enroll-operator-input",
+      "ws-url-input",
+      "gen-key-comment-input",
+    ]) {
+      $(id).addEventListener("input", () => {
+        schedulePersistState(false);
+      });
+    }
+
+    $("manual-bundle-details").addEventListener("toggle", () => {
+      schedulePersistState(true);
     });
 
     // Header controls & notifications
     $("force-active-chk").addEventListener("change", () => {
       sendStatusFrame();
+      schedulePersistState(true);
+    });
+
+    $("sound-alert-chk").addEventListener("change", () => {
+      schedulePersistState(true);
     });
 
     $("btn-enable-notifications").addEventListener("click", async () => {
@@ -2523,11 +3062,50 @@
       requestZellijHosts(true);
     });
 
+    if (syncChannel) {
+      syncChannel.addEventListener("message", (ev) => {
+        const msg = ev.data || {};
+        if (!msg || msg.sender === tabInstanceId) return;
+        if (vaultStore.getMode() !== "persistent") return;
+        if (msg.type === "claim_active") {
+          if (
+            currentBundleInfo &&
+            currentBundleInfo.node_id &&
+            currentBundleInfo.node_id === msg.nodeId &&
+            (ws || reconnectTimer)
+          ) {
+            pausedByOtherTab = true;
+            disconnectWebSocket({
+              preserveWantConnected: true,
+              badgeState: "paused",
+              reason: "Paused (active in another tab)",
+            });
+            logEvent(
+              "info",
+              "Paused WebSocket connection because another tab took ownership of this workstation node."
+            );
+          }
+        } else if (msg.type === "sign_out") {
+          signOutAndClearMemory({ fromOtherTab: true });
+        }
+      });
+    }
+
     policyCleanupTimer = setInterval(() => {
       if (approvalPolicies.length > 0) {
         renderPoliciesUI();
       }
     }, 1000);
+
+    certRenewInterval = setInterval(() => {
+      maybeRenewUserCert(false);
+    }, CERT_RENEW_POLL_MS);
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        maybeRenewUserCert(false);
+      }
+    });
   }
 
   window.addEventListener("DOMContentLoaded", () => {
