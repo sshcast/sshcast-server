@@ -142,6 +142,7 @@ func TestHandleCoordinatorsWithDefaultsAndAssetHeaders(t *testing.T) {
 		"'wasm-unsafe-eval'",
 		"style-src 'self'",
 		"worker-src 'self'",
+		"manifest-src 'self'",
 		"object-src 'none'",
 		"base-uri 'none'",
 		"frame-ancestors 'none'",
@@ -166,10 +167,15 @@ func TestHandleAssetsGzipParityAndStrictCSPCompliance(t *testing.T) {
 		{name: "storage.js", reqPath: "/web/storage.js", contentType: "javascript"},
 		{name: "app.js", reqPath: "/web/app.js", contentType: "javascript"},
 		{name: "scrypt_worker.js", reqPath: "/web/scrypt_worker.js", contentType: "javascript"},
+		{name: "keepalive_worker.js", reqPath: "/web/keepalive_worker.js", contentType: "javascript"},
+		{name: "sw.js", reqPath: "/web/sw.js", contentType: "javascript"},
+		{name: "manifest.webmanifest", reqPath: "/web/manifest.webmanifest", contentType: "application/manifest+json"},
+		{name: "favicon.svg", reqPath: "/web/favicon.svg", contentType: "image/svg+xml"},
 		{name: "sshcast_wasm.wasm", reqPath: "/web/sshcast_wasm.wasm", contentType: "application/wasm"},
 	}
 
 	var indexHTML string
+	var manifestBytes []byte
 	for _, asset := range assets {
 		rawReq := httptest.NewRequest(http.MethodGet, asset.reqPath, nil)
 		rawRec := httptest.NewRecorder()
@@ -187,6 +193,9 @@ func TestHandleAssetsGzipParityAndStrictCSPCompliance(t *testing.T) {
 		}
 		if asset.name == "index.html" {
 			indexHTML = string(rawBytes)
+		}
+		if asset.name == "manifest.webmanifest" {
+			manifestBytes = append([]byte(nil), rawBytes...)
 		}
 
 		gzReq := httptest.NewRequest(http.MethodGet, asset.reqPath, nil)
@@ -210,6 +219,52 @@ func TestHandleAssetsGzipParityAndStrictCSPCompliance(t *testing.T) {
 		}
 		if !bytes.Equal(unpacked, rawBytes) {
 			t.Fatalf("gunzipped %s (%d bytes) does not match raw asset (%d bytes)", asset.name, len(unpacked), len(rawBytes))
+		}
+	}
+
+	// Verify PNG PWA icons are served cleanly.
+	for _, iconPath := range []string{"/web/icon-192.png", "/web/icon-512.png", "/web/icon-maskable-512.png"} {
+		req := httptest.NewRequest(http.MethodGet, iconPath, nil)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", iconPath, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/png") {
+			t.Fatalf("GET %s Content-Type = %q, want image/png", iconPath, ct)
+		}
+		if rec.Body.Len() < 100 {
+			t.Fatalf("GET %s unexpectedly small (%d bytes)", iconPath, rec.Body.Len())
+		}
+	}
+
+	// Validate manifest.webmanifest uses relative URLs so it works under both app.sshcast.net/ and */web/.
+	var manifest struct {
+		ID       string `json:"id"`
+		StartURL string `json:"start_url"`
+		Scope    string `json:"scope"`
+		Icons    []struct {
+			Src string `json:"src"`
+		} `json:"icons"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest.webmanifest: %v", err)
+	}
+	if manifest.ID != "./" || manifest.StartURL != "./" || manifest.Scope != "./" {
+		t.Fatalf("manifest URLs must be relative './', got id=%q start_url=%q scope=%q", manifest.ID, manifest.StartURL, manifest.Scope)
+	}
+	if len(manifest.Icons) == 0 {
+		t.Fatalf("expected non-empty icons array in manifest.webmanifest")
+	}
+	for _, ic := range manifest.Icons {
+		if !strings.HasPrefix(ic.Src, "./") {
+			t.Fatalf("manifest icon src must be relative './', got %q", ic.Src)
+		}
+		iconReq := httptest.NewRequest(http.MethodGet, "/web/"+strings.TrimPrefix(ic.Src, "./"), nil)
+		iconRec := httptest.NewRecorder()
+		handler(iconRec, iconReq)
+		if iconRec.Code != http.StatusOK {
+			t.Fatalf("manifest icon %q returned status %d", ic.Src, iconRec.Code)
 		}
 	}
 
