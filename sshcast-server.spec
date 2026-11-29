@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-server
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Stateless Active-Active Coordinator Server for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -64,5 +64,8 @@ install -D -m 0644 systemd/server.toml %{buildroot}%{_sysconfdir}/sshcast/server
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/sshcast/server.toml
 
 %changelog
+* Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.1-1
+- Add GitHub sign-in, device pairing, recovery vault, bundle minting, and ephemeral SSH keygen to browser WASM workstation, plus optional default_domain/default_operator_url discovery
+
 * Sun Nov 08 2026 Paul Komkoff <i@stingr.net> - 0.1.0-1
 - Initial Fedora RPM package for sshcast-server
