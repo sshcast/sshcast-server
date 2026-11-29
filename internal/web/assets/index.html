@@ -3,34 +3,65 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0d1117" />
   <title>Sshcast Browser Workstation (WASM SSH Agent)</title>
+  <link id="app-favicon" rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <header>
+  <header class="app-header">
     <div class="brand">
-      <h1>Sshcast Browser Workstation</h1>
-      <span id="wasm-engine-badge" class="badge badge-neutral">Initializing WASM...</span>
+      <img src="./favicon.svg" alt="" width="24" height="24" class="brand-icon" />
+      <h1>Sshcast</h1>
       <span id="conn-status-badge" class="badge badge-neutral">Disconnected</span>
-      <span id="storage-status-badge" class="badge badge-neutral">Vault: Initializing...</span>
-      <span id="conn-detail-text" class="muted"></span>
+      <span id="wasm-engine-badge" class="badge badge-neutral">Initializing WASM...</span>
+      <span id="storage-status-badge" class="badge badge-neutral hidden">Vault: Initializing...</span>
+      <span id="conn-detail-text" class="muted header-detail"></span>
     </div>
     <div class="header-controls">
-      <label class="checkbox-label" title="Route SSH signing requests to this browser workstation first">
-        <input type="checkbox" id="force-active-chk" checked />
-        Force Priority (Active Workstation)
-      </label>
-      <label class="checkbox-label">
+      <label class="toggle-pill" title="Play audio chime on incoming signing or pairing requests">
         <input type="checkbox" id="sound-alert-chk" checked />
-        Audio Chime
+        <span>Chime</span>
       </label>
-      <button id="btn-enable-notifications" type="button" class="btn btn-sm">Enable Desktop Notifications</button>
+      <button id="btn-enable-notifications" type="button" class="btn btn-sm">Enable Alerts</button>
+      <button id="btn-popout-pip" type="button" class="btn btn-sm hidden" title="Open always-on-top mini approval monitor">Pop Out</button>
+      <button id="btn-install-pwa" type="button" class="btn btn-sm btn-primary hidden" title="Install Sshcast as a standalone app">Install App</button>
+      <button
+        id="btn-settings-popover"
+        type="button"
+        class="btn btn-sm"
+        popovertarget="settings-popover"
+        aria-controls="settings-popover"
+        aria-expanded="false"
+      >Settings</button>
     </div>
   </header>
 
+  <div id="settings-popover" popover="auto" class="settings-popover" role="region" aria-label="Workstation Settings">
+    <div class="popover-head">Workstation Settings</div>
+    <label class="checkbox-label popover-check" title="Route SSH signing requests to this browser workstation first">
+      <input type="checkbox" id="force-active-chk" checked />
+      <span>Force Priority (Active Workstation)</span>
+    </label>
+    <div class="popover-status-grid">
+      <span class="muted">WASM Engine</span>
+      <span id="settings-wasm-status" class="mono-sm">Initializing...</span>
+      <span class="muted">Browser Vault</span>
+      <span id="settings-storage-status" class="mono-sm">Initializing...</span>
+      <span class="muted">OS Alerts</span>
+      <span id="settings-notif-status" class="mono-sm">Checking...</span>
+    </div>
+    <div class="row popover-actions">
+      <button id="btn-test-chime" type="button" class="btn btn-sm">Test Chime</button>
+      <button id="btn-toggle-all-sections" type="button" class="btn btn-sm" aria-expanded="false">Expand All Sections</button>
+    </div>
+  </div>
+
   <main>
-    <!-- Incoming Device Pairing Approval Banner (Approver Side, Full Width) -->
-    <section id="pairing-approver-card" class="card full-width approval-banner hidden" aria-live="polite">
+    <!-- Incoming Device Pairing Approval Banner (Approver Side) -->
+    <section id="pairing-approver-card" class="card approval-banner pairing-approver-banner hidden" aria-live="polite">
       <div class="card-header pairing-header">
         <h2>New Device Pairing Request</h2>
         <span id="approver-pairing-id-badge" class="badge badge-warn"></span>
@@ -55,18 +86,27 @@
       <div id="approver-pairing-status" class="status-text"></div>
     </section>
 
-    <!-- Live SSH Signing Approval Card (Full Width) -->
-    <section class="card full-width">
+    <!-- Live SSH Signing Approval Stage (Always visible at top) -->
+    <section id="approvals-card" class="card">
       <div class="card-header">
-        <h2>SSH Signing Approval &amp; 15-Minute Session Policy</h2>
+        <h2>SSH Signing Approvals</h2>
         <span id="pending-count-badge" class="badge badge-neutral">0 Pending</span>
       </div>
 
-      <div id="sign-idle-box" class="muted idle-box">
-        Waiting for incoming SSH signing requests from connected relays. End-to-end Ed25519 relay signatures and RFC 4252 SSH userauth payloads are verified inside WebAssembly before prompting.
+      <div id="sign-idle-box" class="sign-idle-bar muted">
+        <span class="ready-dot" aria-hidden="true"></span>
+        <span>Ready — listening for incoming SSH signing requests (Ed25519 &amp; RFC 4252 verified in WASM).</span>
       </div>
 
       <div id="sign-approval-card" class="approval-banner hidden">
+        <div class="countdown-wrap">
+          <div class="countdown-meta">
+            <span class="countdown-label">Approval window</span>
+            <span id="req-countdown-text" class="mono-sm">60s left</span>
+          </div>
+          <progress id="req-countdown-progress" class="countdown-bar" max="60000" value="60000"></progress>
+        </div>
+
         <div id="req-missing-key-warn" class="status-text text-err hidden missing-key-warn">
           The requested SSH public key is not currently loaded in the Browser WASM Agent. Load or generate the matching private key below or deny this request.
         </div>
@@ -91,313 +131,368 @@
           <div class="kv-val" id="req-id"></div>
         </div>
         <div class="row">
-          <button id="btn-approve-once" type="button" class="btn btn-success">Approve Once</button>
-          <button id="btn-approve-tool-15m" type="button" class="btn btn-primary">Approve Tool (15m)</button>
+          <button id="btn-approve-once" type="button" class="btn btn-success">
+            <span>Approve Once</span>
+            <kbd class="kbd-hint">Alt+A</kbd>
+          </button>
+          <button id="btn-approve-tool-15m" type="button" class="btn btn-primary">
+            <span id="btn-approve-tool-15m-label">Approve Tool (15m)</span>
+            <kbd class="kbd-hint">Alt+T</kbd>
+          </button>
           <button id="btn-approve-host-15m" type="button" class="btn">Approve ALL on Host (15m)</button>
-          <button id="btn-deny-req" type="button" class="btn btn-danger">Deny</button>
+          <button id="btn-deny-req" type="button" class="btn btn-danger">
+            <span>Deny</span>
+            <kbd class="kbd-hint">Alt+D</kbd>
+          </button>
         </div>
+        <div id="req-queue-preview" class="queue-preview hidden"></div>
       </div>
 
-      <div class="mt-14">
+      <div id="policies-section" class="mt-14 hidden">
         <label>Active 15-Minute Auto-Approve Policies</label>
-        <table>
-          <thead>
-            <tr>
-              <th>Verified Host</th>
-              <th>Allowed Tool</th>
-              <th>Expires In</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="policies-tbody">
-            <tr><td colspan="4" class="empty-cell">No active 15-minute auto-approve rules.</td></tr>
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Verified Host</th>
+                <th>Allowed Tool</th>
+                <th>Expires In</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="policies-tbody">
+              <tr><td colspan="4" class="empty-cell">No active 15-minute auto-approve rules.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <!-- Card 1: GitHub Sign-In, Device Pairing & Manual Bundle -->
-    <section class="card">
-      <div class="card-header">
-        <h2>1. Sign In &amp; Workstation Enrollment</h2>
-        <span id="root-key-badge" class="badge badge-neutral">Not Signed In</span>
-      </div>
-
-      <div id="identity-summary-box" class="subpanel hidden mt-0 mb-12">
-        <div class="kv-grid mb-4">
-          <div class="kv-key">User ID:</div>
-          <div class="kv-val" id="id-user-id"></div>
-          <div class="kv-key">User Pubkey:</div>
-          <div class="kv-val" id="id-user-pubkey"></div>
-          <div class="kv-key">Workstation Node:</div>
-          <div class="kv-val" id="id-node-id"></div>
-          <div class="kv-key">Root Key Status:</div>
-          <div class="kv-val" id="id-root-key-state"></div>
-        </div>
-        <div class="row mt-8">
-          <button id="btn-quick-connect" type="button" class="btn btn-sm btn-primary hidden">Connect</button>
-          <button id="btn-quick-disconnect" type="button" class="btn btn-sm hidden">Disconnect</button>
-        </div>
-      </div>
-
-      <form id="github-enroll-form">
-        <div class="form-grid">
-          <div>
-            <label for="enroll-node-input">Workstation Name</label>
-            <input type="text" id="enroll-node-input" value="browser-workstation" autocomplete="off" />
+    <!-- Collapsible Section 1: Account & Connection -->
+    <details id="section-account" class="card section-card" open>
+      <summary class="section-summary">
+        <span class="section-title">Account &amp; Connection</span>
+        <span class="summary-meta">
+          <span id="account-summary-hint" class="muted">Not signed in</span>
+          <span id="root-key-badge" class="badge badge-neutral">Not Signed In</span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div id="identity-summary-box" class="subpanel hidden mt-0 mb-12">
+          <div class="kv-grid mb-4">
+            <div class="kv-key">User ID:</div>
+            <div class="kv-val" id="id-user-id"></div>
+            <div class="kv-key">User Pubkey:</div>
+            <div class="kv-val" id="id-user-pubkey"></div>
+            <div class="kv-key">Workstation Node:</div>
+            <div class="kv-val" id="id-node-id"></div>
+            <div class="kv-key">Root Key Status:</div>
+            <div class="kv-val" id="id-root-key-state"></div>
           </div>
-          <div>
-            <label for="enroll-domain-input">Swarm Domain (<code>_sshcast.&lt;domain&gt;</code>)</label>
-            <input type="text" id="enroll-domain-input" placeholder="sshcast.net" autocomplete="off" />
-          </div>
-        </div>
-        <label for="enroll-operator-input">Operator URL (auto-discovered via DNS TXT or override)</label>
-        <input type="url" id="enroll-operator-input" placeholder="https://op.sshcast.net" autocomplete="off" />
-
-        <div class="row">
-          <button id="btn-github-login" type="submit" class="btn btn-primary">Sign in with GitHub</button>
-          <button id="btn-sign-out" type="button" class="btn btn-danger hidden">Sign Out &amp; Wipe Local Data</button>
-        </div>
-      </form>
-
-      <div class="subpanel">
-        <div class="persistence-header">
-          <label for="persistence-mode-select" class="m-0">Browser Storage &amp; Reload Persistence</label>
-          <span id="persistence-detail-badge" class="badge badge-neutral">Checking...</span>
-        </div>
-        <select id="persistence-mode-select" class="persistence-select">
-          <option value="persistent">Remember this browser (Encrypted IndexedDB — survives reloads &amp; restarts)</option>
-          <option value="tab">This tab only (Encrypted sessionStorage — survives F5, wipes on tab close)</option>
-          <option value="memory">Memory only (Ephemeral — wipes on reload or shared devices)</option>
-        </select>
-        <div id="persistence-help-text" class="muted persistence-help">
-          Encrypted with AES-256-GCM using a non-extractable WebCrypto key stored in IndexedDB.
-        </div>
-      </div>
-
-      <div id="enroll-progress-box" class="subpanel hidden" aria-live="polite">
-        <div id="enroll-progress-text" class="status-text mt-0"></div>
-        <div class="row mt-8">
-          <a id="enroll-auth-link" class="btn btn-sm btn-primary hidden" href="#" target="_blank" rel="noopener noreferrer">Open GitHub Sign-In</a>
-          <button id="btn-cancel-enroll" type="button" class="btn btn-sm">Cancel</button>
-        </div>
-      </div>
-
-      <!-- Existing-Account Pairing / Recovery Unlock / Lost-Key Reset -->
-      <div id="pairing-required-box" class="pairing-banner hidden" aria-live="polite">
-        <div class="bold-mb-4">Existing Sshcast Account Detected</div>
-        <div id="pairing-account-info" class="muted mb-8"></div>
-        <div>
-          <label>Verification Code (SAS)</label>
-          <div id="pairing-sas-code" class="sas-pill">---</div>
-        </div>
-        <p class="muted mt-6 mb-10">
-          Approve this request on an existing Sshcast workstation showing the matching code, or unlock below:
-        </p>
-
-        <div id="unlock-vault-section" class="subpanel hidden mt-8">
-          <form id="unlock-vault-form">
-            <label for="unlock-passphrase-input">Unlock with Recovery Passphrase</label>
+          <div class="row mt-8 row-between">
             <div class="row mt-0">
-              <input type="password" id="unlock-passphrase-input" autocomplete="current-password" placeholder="Enter recovery passphrase" class="flex-1 mb-0" />
-              <button id="btn-unlock-vault" type="submit" class="btn btn-success">Unlock</button>
+              <button id="btn-quick-connect" type="button" class="btn btn-sm btn-primary hidden">Connect</button>
+              <button id="btn-quick-disconnect" type="button" class="btn btn-sm hidden">Disconnect</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="sign-out-row" class="row mt-0 mb-12 hidden">
+          <button id="btn-sign-out" type="button" class="btn btn-sm btn-danger hidden">Sign Out &amp; Wipe Local Data</button>
+        </div>
+
+        <div id="enroll-progress-box" class="subpanel hidden mt-0 mb-12" aria-live="polite">
+          <div id="enroll-progress-text" class="status-text mt-0"></div>
+          <div class="row mt-8">
+            <a id="enroll-auth-link" class="btn btn-sm btn-primary hidden" href="#" target="_blank" rel="noopener noreferrer">Open GitHub Sign-In</a>
+            <button id="btn-cancel-enroll" type="button" class="btn btn-sm">Cancel</button>
+          </div>
+        </div>
+
+        <!-- Existing-Account Pairing / Recovery Unlock / Lost-Key Reset -->
+        <div id="pairing-required-box" class="pairing-banner hidden mt-0 mb-12" aria-live="polite">
+          <div class="bold-mb-4">Existing Sshcast Account Detected</div>
+          <div id="pairing-account-info" class="muted mb-8"></div>
+          <div>
+            <label>Verification Code (SAS)</label>
+            <div id="pairing-sas-code" class="sas-pill">---</div>
+          </div>
+          <p class="muted mt-6 mb-10">
+            Approve this request on an existing Sshcast workstation showing the matching code, or unlock below:
+          </p>
+
+          <div id="unlock-vault-section" class="subpanel hidden mt-8">
+            <form id="unlock-vault-form">
+              <label for="unlock-passphrase-input">Unlock with Recovery Passphrase</label>
+              <div class="row mt-0">
+                <input type="password" id="unlock-passphrase-input" autocomplete="current-password" placeholder="Enter recovery passphrase" class="flex-1 mb-0" />
+                <button id="btn-unlock-vault" type="submit" class="btn btn-success">Unlock</button>
+              </div>
+            </form>
+            <div id="unlock-vault-status" class="status-text"></div>
+          </div>
+
+          <div class="row mt-10 row-between">
+            <span class="muted">Lost all old devices and forgot passphrase?</span>
+            <button id="btn-open-reset-dialog" type="button" class="btn btn-sm btn-danger">Reset Account &amp; Replace Root Key</button>
+          </div>
+        </div>
+
+        <details id="enroll-form-details" class="disclosure mt-0" open>
+          <summary>Sign in with GitHub / Workstation Setup</summary>
+          <form id="github-enroll-form">
+            <div class="form-grid">
+              <div>
+                <label for="enroll-node-input">Workstation Name</label>
+                <input type="text" id="enroll-node-input" value="browser-workstation" autocomplete="off" />
+              </div>
+              <div>
+                <label for="enroll-domain-input">Swarm Domain (<code>_sshcast.&lt;domain&gt;</code>)</label>
+                <input type="text" id="enroll-domain-input" placeholder="sshcast.net" autocomplete="off" />
+              </div>
+            </div>
+            <label for="enroll-operator-input">Operator URL (auto-discovered via DNS TXT or override)</label>
+            <input type="url" id="enroll-operator-input" placeholder="https://op.sshcast.net" autocomplete="off" />
+
+            <div class="row">
+              <button id="btn-github-login" type="submit" class="btn btn-primary">Sign in with GitHub</button>
             </div>
           </form>
-          <div id="unlock-vault-status" class="status-text"></div>
+        </details>
+
+        <div class="subpanel">
+          <div class="persistence-header">
+            <label for="persistence-mode-select" class="m-0">Browser Storage &amp; Reload Persistence</label>
+            <span id="persistence-detail-badge" class="badge badge-neutral">Checking...</span>
+          </div>
+          <select id="persistence-mode-select" class="persistence-select">
+            <option value="persistent">Remember this browser (Encrypted IndexedDB — survives reloads &amp; restarts)</option>
+            <option value="tab">This tab only (Encrypted sessionStorage — survives F5, wipes on tab close)</option>
+            <option value="memory">Memory only (Ephemeral — wipes on reload or shared devices)</option>
+          </select>
+          <div id="persistence-help-text" class="muted persistence-help">
+            Encrypted with AES-256-GCM using a non-extractable WebCrypto key stored in IndexedDB.
+          </div>
         </div>
 
-        <div class="row mt-10 row-between">
-          <span class="muted">Lost all old devices and forgot passphrase?</span>
-          <button id="btn-open-reset-dialog" type="button" class="btn btn-sm btn-danger">Reset Account &amp; Replace Root Key</button>
-        </div>
+        <details id="manual-bundle-details" class="disclosure">
+          <summary>Manual Enrollment Bundle (<code>sc1_...</code>) &amp; Root Key (<code>scu1_...</code>)</summary>
+
+          <label for="bundle-input">Client Enrollment Bundle (<code>sc1_...</code>)</label>
+          <textarea id="bundle-input" placeholder="Paste your sc1_... client enrollment bundle here"></textarea>
+
+          <label for="ws-url-input">Coordinator WebSocket Endpoint (<code>wss://.../ws/workstation</code>)</label>
+          <input type="text" id="ws-url-input" placeholder="wss://c1.sshcast.net/ws/workstation" />
+
+          <div class="row row-between">
+            <div class="row mt-0">
+              <button id="btn-clear-storage" type="button" class="btn btn-sm">Clear Stored Vault</button>
+            </div>
+            <div class="row mt-0">
+              <button id="btn-disconnect" type="button" class="btn">Disconnect</button>
+              <button id="btn-connect" type="button" class="btn btn-primary">Connect Workstation</button>
+            </div>
+          </div>
+          <div id="bundle-status" class="status-text"></div>
+
+          <hr class="divider" />
+
+          <label for="root-key-import-input">Import User Root Key Token (<code>scu1_...</code>)</label>
+          <div class="row mt-0">
+            <input type="password" id="root-key-import-input" autocomplete="off" placeholder="scu1_..." class="flex-1 mb-0" />
+            <button id="btn-import-root-key" type="button" class="btn">Import Root Key</button>
+            <button id="btn-export-root-key" type="button" class="btn" disabled>Export <code>scu1_</code></button>
+          </div>
+          <div id="root-key-status" class="status-text"></div>
+        </details>
       </div>
+    </details>
 
-      <details id="manual-bundle-details" class="disclosure">
-        <summary>Manual Enrollment Bundle (<code>sc1_...</code>) &amp; Root Key (<code>scu1_...</code>)</summary>
-
-        <label for="bundle-input">Client Enrollment Bundle (<code>sc1_...</code>)</label>
-        <textarea id="bundle-input" placeholder="Paste your sc1_... client enrollment bundle here"></textarea>
-
-        <label for="ws-url-input">Coordinator WebSocket Endpoint (<code>wss://.../ws/workstation</code>)</label>
-        <input type="text" id="ws-url-input" placeholder="wss://c1.sshcast.net/ws/workstation" />
-
-        <div class="row row-between">
-          <div class="row mt-0">
-            <button id="btn-clear-storage" type="button" class="btn btn-sm">Clear Stored Vault</button>
-          </div>
-          <div class="row mt-0">
-            <button id="btn-disconnect" type="button" class="btn">Disconnect</button>
-            <button id="btn-connect" type="button" class="btn btn-primary">Connect Workstation</button>
-          </div>
+    <!-- Collapsible Section 2: Built-in WASM SSH Agent Key Ring -->
+    <details id="section-keys" class="card section-card">
+      <summary class="section-summary">
+        <span class="section-title">SSH Agent Keys</span>
+        <span class="summary-meta">
+          <span id="keys-count-badge" class="badge badge-neutral">0 Key(s)</span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Fingerprint</th>
+                <th>Comment</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keys-tbody">
+              <tr><td colspan="4" class="empty-cell">No SSH keys loaded in browser WASM agent yet. Generate or import a key below.</td></tr>
+            </tbody>
+          </table>
         </div>
-        <div id="bundle-status" class="status-text"></div>
+
+        <details id="add-key-details" class="disclosure mt-0" open>
+          <summary>Generate or Import SSH Key</summary>
+
+          <div class="subpanel mt-0 mb-12">
+            <label for="gen-key-comment-input">Generate <code>ssh-ed25519</code> Key</label>
+            <div class="row mt-0">
+              <input type="text" id="gen-key-comment-input" value="browser-workstation" autocomplete="off" class="flex-1 mb-0" />
+              <button id="btn-generate-ssh-key" type="button" class="btn btn-primary">Generate Key</button>
+            </div>
+            <div id="gen-key-output" class="hidden mt-8">
+              <label>Public Key (<code>authorized_keys</code>)</label>
+              <pre tabindex="0" role="region" aria-label="Generated SSH public key"><code id="gen-key-pub-line"></code></pre>
+              <button id="btn-copy-gen-pubkey" type="button" class="btn btn-sm">Copy Public Key</button>
+            </div>
+          </div>
+
+          <div class="row mb-8 row-between">
+            <label for="ssh-key-pem-input" class="m-0">Import SSH Private Key (<code>ssh-ed25519</code> or <code>ssh-rsa</code>, OpenSSH or RSA PEM)</label>
+            <input type="file" id="ssh-key-file-input" class="file-input-compact" />
+          </div>
+          <textarea id="ssh-key-pem-input" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"></textarea>
+
+          <div class="row">
+            <input type="password" id="ssh-key-passphrase-input" autocomplete="off" placeholder="Passphrase (leave empty if unencrypted)" class="flex-1 mb-0" />
+            <button id="btn-add-ssh-key" type="button" class="btn btn-primary">Load Key into WASM Agent</button>
+          </div>
+          <div id="key-add-status" class="status-text"></div>
+        </details>
+      </div>
+    </details>
+
+    <!-- Collapsible Section 3: Recovery Passphrase & Node Grants -->
+    <details id="section-recovery" class="card section-card">
+      <summary class="section-summary">
+        <span class="section-title">Recovery Passphrase &amp; Node Grants</span>
+        <span class="summary-meta">
+          <span id="vault-badge" class="badge badge-neutral">Unavailable</span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <p id="root-key-required-hint" class="muted mt-0">
+          Sign in with GitHub or import a <code>scu1_...</code> / <code>.rk_</code> root key to manage your encrypted recovery vault or mint enrollment bundles for relays and other devices.
+        </p>
+
+        <div id="recovery-vault-section">
+          <h3 class="heading-tight">Recovery Passphrase Vault</h3>
+          <div id="vault-status-text" class="status-text mb-8">Not checked yet.</div>
+          <form id="set-vault-form">
+            <div class="form-grid">
+              <div>
+                <label for="vault-pass-1">New Recovery Passphrase (min 8 chars)</label>
+                <input type="password" id="vault-pass-1" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" />
+              </div>
+              <div>
+                <label for="vault-pass-2">Confirm Passphrase</label>
+                <input type="password" id="vault-pass-2" autocomplete="new-password" minlength="8" placeholder="Re-enter passphrase" />
+              </div>
+            </div>
+            <div class="row mt-0">
+              <button id="btn-set-vault" type="submit" class="btn btn-primary" disabled>Set / Rotate Passphrase</button>
+              <button id="btn-remove-vault" type="button" class="btn btn-danger" disabled>Remove Vault</button>
+            </div>
+          </form>
+          <div id="vault-action-status" class="status-text"></div>
+        </div>
 
         <hr class="divider" />
 
-        <label for="root-key-import-input">Import User Root Key Token (<code>scu1_...</code>)</label>
-        <div class="row mt-0">
-          <input type="password" id="root-key-import-input" autocomplete="off" placeholder="scu1_..." class="flex-1 mb-0" />
-          <button id="btn-import-root-key" type="button" class="btn">Import Root Key</button>
-          <button id="btn-export-root-key" type="button" class="btn" disabled>Export <code>scu1_</code></button>
-        </div>
-        <div id="root-key-status" class="status-text"></div>
-      </details>
-    </section>
-
-    <!-- Card 2: Built-in WASM SSH Agent Key Ring -->
-    <section class="card">
-      <div class="card-header">
-        <h2>2. Built-in WASM SSH Agent Key Ring</h2>
-        <span id="keys-count-badge" class="badge badge-neutral">0 Key(s)</span>
-      </div>
-
-      <table>
-        <thead>
-          <tr>
-            <th>Type</th>
-            <th>Fingerprint</th>
-            <th>Comment</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="keys-tbody">
-          <tr><td colspan="4" class="empty-cell">No SSH keys loaded in browser WASM agent yet. Generate or import a key below.</td></tr>
-        </tbody>
-      </table>
-
-      <div class="subpanel mt-0 mb-12">
-        <label for="gen-key-comment-input">Generate <code>ssh-ed25519</code> Key</label>
-        <div class="row mt-0">
-          <input type="text" id="gen-key-comment-input" value="browser-workstation" autocomplete="off" class="flex-1 mb-0" />
-          <button id="btn-generate-ssh-key" type="button" class="btn btn-primary">Generate Key</button>
-        </div>
-        <div id="gen-key-output" class="hidden mt-8">
-          <label>Public Key (<code>authorized_keys</code>)</label>
-          <pre tabindex="0" role="region" aria-label="Generated SSH public key"><code id="gen-key-pub-line"></code></pre>
-          <button id="btn-copy-gen-pubkey" type="button" class="btn btn-sm">Copy Public Key</button>
-        </div>
-      </div>
-
-      <div class="row mb-8 row-between">
-        <label for="ssh-key-pem-input" class="m-0">Import SSH Private Key (<code>ssh-ed25519</code> or <code>ssh-rsa</code>, OpenSSH or RSA PEM)</label>
-        <input type="file" id="ssh-key-file-input" class="file-input-compact" />
-      </div>
-      <textarea id="ssh-key-pem-input" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"></textarea>
-
-      <div class="row">
-        <input type="password" id="ssh-key-passphrase-input" autocomplete="off" placeholder="Passphrase (leave empty if unencrypted)" class="flex-1 mb-0" />
-        <button id="btn-add-ssh-key" type="button" class="btn btn-primary">Load Key into WASM Agent</button>
-      </div>
-      <div id="key-add-status" class="status-text"></div>
-    </section>
-
-    <!-- Card 3: Recovery Passphrase & Node Bundle Minting -->
-    <section class="card">
-      <div class="card-header">
-        <h2>3. Recovery Passphrase &amp; Node Grants</h2>
-        <span id="vault-badge" class="badge badge-neutral">Unavailable</span>
-      </div>
-
-      <p id="root-key-required-hint" class="muted mt-0">
-        Sign in with GitHub or import a <code>scu1_...</code> / <code>.rk_</code> root key to manage your encrypted recovery vault or mint enrollment bundles for relays and other devices.
-      </p>
-
-      <div id="recovery-vault-section">
-        <h3 class="heading-tight">Recovery Passphrase Vault</h3>
-        <div id="vault-status-text" class="status-text mb-8">Not checked yet.</div>
-        <form id="set-vault-form">
-          <div class="form-grid">
-            <div>
-              <label for="vault-pass-1">New Recovery Passphrase (min 8 chars)</label>
-              <input type="password" id="vault-pass-1" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" />
+        <div id="mint-bundle-section">
+          <h3 class="mt-0">Mint Relay or Client Enrollment Bundle</h3>
+          <form id="mint-bundle-form">
+            <div class="form-grid">
+              <div>
+                <label for="mint-node-input">Target Node Name</label>
+                <input type="text" id="mint-node-input" placeholder="e.g. prod-bastion.local" autocomplete="off" />
+              </div>
+              <div>
+                <label for="mint-role-select">Node Role</label>
+                <select id="mint-role-select">
+                  <option value="RELAY">RELAY (sshcast-relay)</option>
+                  <option value="CLIENT">CLIENT (workstation)</option>
+                </select>
+              </div>
             </div>
-            <div>
-              <label for="vault-pass-2">Confirm Passphrase</label>
-              <input type="password" id="vault-pass-2" autocomplete="new-password" minlength="8" placeholder="Re-enter passphrase" />
+            <div class="form-grid">
+              <div>
+                <label for="mint-expires-input">Expiration Days (0 = never)</label>
+                <input type="number" id="mint-expires-input" min="0" value="0" />
+              </div>
+              <div class="inline-check-wrap">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="mint-include-rk-chk" disabled />
+                  Include root key (<code>.rk_</code>, client only)
+                </label>
+              </div>
             </div>
-          </div>
-          <div class="row mt-0">
-            <button id="btn-set-vault" type="submit" class="btn btn-primary" disabled>Set / Rotate Passphrase</button>
-            <button id="btn-remove-vault" type="button" class="btn btn-danger" disabled>Remove Vault</button>
-          </div>
-        </form>
-        <div id="vault-action-status" class="status-text"></div>
-      </div>
+            <div class="row mt-0">
+              <button id="btn-mint-bundle" type="submit" class="btn btn-primary" disabled>Generate Enrollment Bundle</button>
+            </div>
+          </form>
+          <div id="mint-status" class="status-text"></div>
 
-      <hr class="divider" />
-
-      <div id="mint-bundle-section">
-        <h3 class="mt-0">Mint Relay or Client Enrollment Bundle</h3>
-        <form id="mint-bundle-form">
-          <div class="form-grid">
-            <div>
-              <label for="mint-node-input">Target Node Name</label>
-              <input type="text" id="mint-node-input" placeholder="e.g. prod-bastion.local" autocomplete="off" />
+          <div id="mint-output-box" class="subpanel hidden">
+            <label>Init Command</label>
+            <pre tabindex="0" role="region" aria-label="Node initialization command"><code id="mint-command-out"></code></pre>
+            <div class="row mt-0">
+              <button id="btn-copy-mint-cmd" type="button" class="btn btn-sm btn-primary">Copy Command</button>
+              <button id="btn-copy-mint-token" type="button" class="btn btn-sm">Copy <code>sc1_</code> Token Only</button>
             </div>
-            <div>
-              <label for="mint-role-select">Node Role</label>
-              <select id="mint-role-select">
-                <option value="RELAY">RELAY (sshcast-relay)</option>
-                <option value="CLIENT">CLIENT (workstation)</option>
-              </select>
-            </div>
-          </div>
-          <div class="form-grid">
-            <div>
-              <label for="mint-expires-input">Expiration Days (0 = never)</label>
-              <input type="number" id="mint-expires-input" min="0" value="0" />
-            </div>
-            <div class="inline-check-wrap">
-              <label class="checkbox-label">
-                <input type="checkbox" id="mint-include-rk-chk" disabled />
-                Include root key (<code>.rk_</code>, client only)
-              </label>
-            </div>
-          </div>
-          <div class="row mt-0">
-            <button id="btn-mint-bundle" type="submit" class="btn btn-primary" disabled>Generate Enrollment Bundle</button>
-          </div>
-        </form>
-        <div id="mint-status" class="status-text"></div>
-
-        <div id="mint-output-box" class="subpanel hidden">
-          <label>Init Command</label>
-          <pre tabindex="0" role="region" aria-label="Node initialization command"><code id="mint-command-out"></code></pre>
-          <div class="row mt-0">
-            <button id="btn-copy-mint-cmd" type="button" class="btn btn-sm btn-primary">Copy Command</button>
-            <button id="btn-copy-mint-token" type="button" class="btn btn-sm">Copy <code>sc1_</code> Token Only</button>
           </div>
         </div>
       </div>
-    </section>
+    </details>
 
-    <!-- Card 4: Discovered Relay Hosts -->
-    <section class="card">
-      <div class="card-header">
-        <h2>4. Online Relay Hosts &amp; Zellij Sessions</h2>
-        <button id="btn-refresh-zellij" type="button" class="btn btn-sm">Refresh Hosts</button>
+    <!-- Collapsible Section 4: Online Relay Hosts & Zellij Sessions -->
+    <details id="section-hosts" class="card section-card">
+      <summary class="section-summary">
+        <span class="section-title">Online Relay Hosts &amp; Zellij Sessions</span>
+        <span class="summary-meta">
+          <span id="hosts-count-badge" class="badge badge-neutral">0 Online</span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div class="row row-between mt-0 mb-10">
+          <span class="muted">Discovered remote hosts connected for this account.</span>
+          <button id="btn-refresh-zellij" type="button" class="btn btn-sm">Refresh Hosts</button>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Relay Host (node_id)</th>
+                <th>Zellij Status</th>
+                <th>Sessions</th>
+              </tr>
+            </thead>
+            <tbody id="zellij-hosts-tbody">
+              <tr><td colspan="3" class="empty-cell">No online Zellij relay hosts reported for this user.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Relay Host (node_id)</th>
-            <th>Zellij Status</th>
-            <th>Sessions</th>
-          </tr>
-        </thead>
-        <tbody id="zellij-hosts-tbody">
-          <tr><td colspan="3" class="empty-cell">No online Zellij relay hosts reported for this user.</td></tr>
-        </tbody>
-      </table>
-    </section>
+    </details>
 
-    <!-- Activity Log (Full Width) -->
-    <section class="card full-width">
-      <div class="card-header">
-        <h2>Workstation Event Log</h2>
+    <!-- Collapsible Section 5: Workstation Event Log -->
+    <details id="section-log" class="card section-card">
+      <summary class="section-summary">
+        <span class="section-title">Workstation Event Log</span>
+        <span class="summary-meta">
+          <span id="log-count-badge" class="badge badge-neutral">0 Events</span>
+        </span>
+      </summary>
+      <div class="section-body">
+        <div class="row row-between mt-0 mb-8">
+          <span class="muted">Recent client, WebSocket, and signing events (newest first, up to 200).</span>
+          <button id="btn-clear-log" type="button" class="btn btn-sm">Clear Log</button>
+        </div>
+        <div id="event-log" class="log-box"></div>
       </div>
-      <div id="event-log" class="log-box"></div>
-    </section>
+    </details>
   </main>
 
   <!-- Modal: Confirm Lost-Key Account Reset -->
