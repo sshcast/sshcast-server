@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-server
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Stateless Active-Active Coordinator Server for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -64,6 +64,9 @@ install -D -m 0644 systemd/server.toml %{buildroot}%{_sysconfdir}/sshcast/server
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/sshcast/server.toml
 
 %changelog
+* Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.3-1
+- Overhaul Browser WASM workstation ergonomics with installable PWA, network-first shell Service Worker, background keepalive worker, dynamic favicon/title/OS alerts, keyboard shortcuts, Document Picture-in-Picture mini-monitor, and smart collapsible sections
+
 * Sun Nov 29 2026 Paul Komkoff <i@stingr.net> - 0.1.2-1
 - Persist encrypted Browser WASM workstation state across reloads with hardened CSP/COOP/CORP headers and updated embedded WASM engine
 
