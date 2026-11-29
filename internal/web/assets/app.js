@@ -6,16 +6,29 @@
   const DEFAULT_SWARM_DOMAIN = "sshcast.net";
   const CERT_RENEW_POLL_MS = 30 * 60 * 1000;
   const MAX_POLICY_TTL_MS = 15 * 60 * 1000;
+  const SIGN_RESPONSE_WINDOW_MS = 60 * 1000;
+  const WS_HEARTBEAT_INTERVAL_MS = 25 * 1000;
+  const WS_STALE_TIMEOUT_MS = 65 * 1000;
+  const WS_WAKE_PROBE_MS = 35 * 1000;
+  const ALLOWED_WORKER_URLS = new Set([
+    "./scrypt_worker.js",
+    "./keepalive_worker.js",
+    "./sw.js",
+  ]);
 
   const vaultStore = window.SshcastVaultStore.create();
   const workerUrlPolicy = window.trustedTypes
     ? window.trustedTypes.createPolicy("sshcast-worker", {
         createScriptURL(url) {
-          if (url === "./scrypt_worker.js") return url;
+          if (ALLOWED_WORKER_URLS.has(url)) return url;
           throw new TypeError(`Blocked untrusted worker URL: ${url}`);
         },
       })
     : null;
+
+  function trustedWorkerUrl(relPath) {
+    return workerUrlPolicy ? workerUrlPolicy.createScriptURL(relPath) : relPath;
+  }
 
   let wasmEngine = null;
   let ws = null;
@@ -25,13 +38,43 @@
   let wantConnected = false;
   let pausedByOtherTab = false;
   let isRestoringState = false;
-  let reconnectTimer = null;
   let reconnectAttempt = 0;
-  let heartbeatTimer = null;
-  let policyCleanupTimer = null;
   let certRenewInterval = null;
   let persistDebounceTimer = null;
   let lastInputEpochMs = Date.now();
+  let lastServerActivityMs = 0;
+  let initialZellijFetchedForSession = false;
+
+  let swRegistration = null;
+  let deferredInstallPrompt = null;
+  let keepaliveScheduler = null;
+  let sharedAudioCtx = null;
+  let alertBlinkPhase = false;
+  let lastConnBadgeState = "disconnected";
+  const activeNotifications = new Map();
+
+  let pipWindow = null;
+  let pipLastRenderKey = "";
+
+  const TOP_SECTION_IDS = [
+    "section-account",
+    "section-keys",
+    "section-recovery",
+    "section-hosts",
+    "section-log",
+  ];
+  const ALL_DISCLOSURE_IDS = [
+    ...TOP_SECTION_IDS,
+    "enroll-form-details",
+    "add-key-details",
+    "manual-bundle-details",
+  ];
+  let sectionOverrides = {};
+  const programmaticToggleTargets = new WeakMap();
+  const reducedMotionMedia =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
 
   let currentBundleInfo = null;
   let discoveredDefaultDomain = "";
@@ -71,6 +114,14 @@
       ? new BroadcastChannel("sshcast_workstation_sync_v1")
       : null;
 
+  function updateLogCountBadge() {
+    const container = $("event-log");
+    const badge = $("log-count-badge");
+    if (!container || !badge) return;
+    const count = container.children.length;
+    badge.textContent = count === 1 ? "1 Event" : `${count} Events`;
+  }
+
   function logEvent(level, msg) {
     const container = $("event-log");
     if (!container) return;
@@ -82,6 +133,399 @@
     while (container.children.length > 200) {
       container.removeChild(container.lastChild);
     }
+    updateLogCountBadge();
+  }
+
+  function createKeepaliveScheduler() {
+    const handlers = new Map();
+    let worker = null;
+
+    if (typeof Worker !== "undefined") {
+      try {
+        worker = new Worker(trustedWorkerUrl("./keepalive_worker.js"));
+        worker.onmessage = (ev) => {
+          const msg = ev && ev.data ? ev.data : {};
+          const entry = handlers.get(msg.id);
+          if (!entry) return;
+          if (msg.type === "timeout") {
+            handlers.delete(msg.id);
+          }
+          try {
+            entry.fn(msg.now || Date.now());
+          } catch (err) {
+            logEvent("warn", `Timer callback error (${msg.id}): ${err.message || err}`);
+          }
+        };
+        worker.onerror = () => {
+          if (worker) {
+            try {
+              worker.terminate();
+            } catch (_) {}
+            worker = null;
+          }
+        };
+      } catch (_) {
+        worker = null;
+      }
+    }
+
+    function clear(id) {
+      const entry = handlers.get(id);
+      if (entry && entry.fallbackHandle != null) {
+        if (entry.kind === "interval") {
+          clearInterval(entry.fallbackHandle);
+        } else {
+          clearTimeout(entry.fallbackHandle);
+        }
+      }
+      handlers.delete(id);
+      if (worker) {
+        worker.postMessage({ op: "clear_interval", id });
+        worker.postMessage({ op: "clear_timeout", id });
+      }
+    }
+
+    function setRepeating(id, ms, fn) {
+      clear(id);
+      if (worker) {
+        handlers.set(id, { kind: "interval", fn, fallbackHandle: null });
+        worker.postMessage({ op: "set_interval", id, ms });
+      } else {
+        const handle = setInterval(() => fn(Date.now()), ms);
+        handlers.set(id, { kind: "interval", fn, fallbackHandle: handle });
+      }
+    }
+
+    function setOnce(id, ms, fn) {
+      clear(id);
+      if (worker) {
+        handlers.set(id, { kind: "timeout", fn, fallbackHandle: null });
+        worker.postMessage({ op: "set_timeout", id, ms });
+      } else {
+        const handle = setTimeout(() => {
+          handlers.delete(id);
+          fn(Date.now());
+        }, ms);
+        handlers.set(id, { kind: "timeout", fn, fallbackHandle: handle });
+      }
+    }
+
+    function has(id) {
+      return handlers.has(id);
+    }
+
+    function destroy() {
+      for (const id of Array.from(handlers.keys())) {
+        clear(id);
+      }
+      if (worker) {
+        try {
+          worker.postMessage({ op: "clear_all" });
+          worker.terminate();
+        } catch (_) {}
+        worker = null;
+      }
+    }
+
+    return { setRepeating, setOnce, clear, has, destroy };
+  }
+
+  function isReducedMotion() {
+    return Boolean(reducedMotionMedia && reducedMotionMedia.matches);
+  }
+
+  function buildFaviconSvgUrl(connState, pendingSignCount, hasPairing, blinkOn) {
+    const totalAlert = pendingSignCount + (hasPairing ? 1 : 0);
+    let ringColor = "#6e7681";
+    let dotColor = "";
+    let badgeHtml = "";
+
+    if (totalAlert > 0) {
+      ringColor = blinkOn ? "#f85149" : "#d29922";
+      const label =
+        totalAlert > 9
+          ? "9+"
+          : hasPairing && pendingSignCount === 0
+          ? "!"
+          : String(totalAlert);
+      const fill = blinkOn ? "#da3633" : "#d29922";
+      badgeHtml =
+        `<circle cx="48" cy="16" r="14" fill="${fill}" stroke="#0d1117" stroke-width="3"/>` +
+        `<text x="48" y="21" text-anchor="middle" font-family="system-ui,sans-serif" font-size="16" font-weight="700" fill="#ffffff">${label}</text>`;
+    } else if (connState === "connected") {
+      ringColor = "#34d399";
+      dotColor = "#3fb950";
+    } else if (connState === "connecting" || connState === "paused") {
+      ringColor = "#d29922";
+      dotColor = "#d29922";
+    }
+
+    const dotHtml = dotColor
+      ? `<circle cx="49" cy="49" r="9" fill="${dotColor}" stroke="#0d1117" stroke-width="3"/>`
+      : "";
+
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">` +
+      `<path d="M32 5L10 13.5V30.5C10 44.8 19.4 55.6 32 59C44.6 55.6 54 44.8 54 30.5V13.5L32 5Z" fill="#0f172a" stroke="${ringColor}" stroke-width="3.5" stroke-linejoin="round"/>` +
+      `<circle cx="24.5" cy="31" r="6.5" stroke="#f8fafc" stroke-width="3"/>` +
+      `<circle cx="24.5" cy="31" r="2" fill="${ringColor}"/>` +
+      `<path d="M31 31H44.5M38.5 31V36.5M43 31V35" stroke="#f8fafc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>` +
+      dotHtml +
+      badgeHtml +
+      `</svg>`;
+    return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  }
+
+  function renderAttentionFrame() {
+    const signTotal = pendingQueue.length + (activePromptReq ? 1 : 0);
+    const hasPairing = Boolean(activeApproverPairing);
+    const totalAlert = signTotal + (hasPairing ? 1 : 0);
+    const blinkOn = isReducedMotion() ? true : alertBlinkPhase;
+
+    const favEl = $("app-favicon");
+    if (favEl) {
+      favEl.href = buildFaviconSvgUrl(lastConnBadgeState, signTotal, hasPairing, blinkOn);
+    }
+
+    if (totalAlert === 0) {
+      document.title = originalTitle;
+      return;
+    }
+
+    if (signTotal > 0 && hasPairing) {
+      document.title = blinkOn
+        ? `(${totalAlert}) SSH & Pairing Request!`
+        : "ACTION REQUIRED — Sshcast";
+    } else if (signTotal > 0) {
+      document.title = blinkOn
+        ? `(${signTotal}) SSH Sign Request!`
+        : "APPROVE SSH? — Sshcast";
+    } else {
+      document.title = blinkOn
+        ? "(!) Device Pairing Request!"
+        : "CONFIRM PAIRING — Sshcast";
+    }
+  }
+
+  function syncAttentionIndicators() {
+    const signTotal = pendingQueue.length + (activePromptReq ? 1 : 0);
+    const totalAlert = signTotal + (activeApproverPairing ? 1 : 0);
+
+    if (typeof navigator.setAppBadge === "function") {
+      if (totalAlert > 0) {
+        navigator.setAppBadge(totalAlert).catch(() => {});
+      } else if (typeof navigator.clearAppBadge === "function") {
+        navigator.clearAppBadge().catch(() => {});
+      }
+    }
+
+    if (totalAlert > 0) {
+      if (!isReducedMotion()) {
+        if (keepaliveScheduler && !keepaliveScheduler.has("alert_blink")) {
+          alertBlinkPhase = true;
+          keepaliveScheduler.setRepeating("alert_blink", 900, () => {
+            alertBlinkPhase = !alertBlinkPhase;
+            renderAttentionFrame();
+          });
+        }
+      } else {
+        if (keepaliveScheduler) keepaliveScheduler.clear("alert_blink");
+        alertBlinkPhase = true;
+      }
+    } else {
+      if (keepaliveScheduler) keepaliveScheduler.clear("alert_blink");
+      alertBlinkPhase = false;
+    }
+    renderAttentionFrame();
+  }
+
+  function focusRelevantBanner(tag) {
+    try {
+      window.focus();
+    } catch (_) {}
+    if (tag && tag.startsWith("pairing-") && activeApproverPairing) {
+      $("pairing-approver-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } else if (activePromptReq) {
+      $("sign-approval-card")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  async function registerServiceWorker() {
+    if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+    try {
+      swRegistration = await navigator.serviceWorker.register(trustedWorkerUrl("./sw.js"), {
+        scope: "./",
+      });
+      navigator.serviceWorker.addEventListener("message", (ev) => {
+        const msg = ev && ev.data ? ev.data : {};
+        if (msg.type === "notification_clicked") {
+          focusRelevantBanner(msg.tag || "");
+        }
+      });
+    } catch (err) {
+      logEvent("warn", `Service Worker registration skipped: ${err.message || err}`);
+    }
+  }
+
+  function syncNotificationUI() {
+    const btn = $("btn-enable-notifications");
+    const statusEl = $("settings-notif-status");
+    if (!("Notification" in window)) {
+      if (btn) {
+        btn.textContent = "Alerts Unsupported";
+        btn.disabled = true;
+      }
+      if (statusEl) statusEl.textContent = "Unsupported";
+      return;
+    }
+
+    const perm = Notification.permission;
+    if (perm === "granted") {
+      if (btn) {
+        btn.textContent = "Alerts: On";
+        btn.disabled = false;
+        btn.title = "Desktop alerts enabled (click to send a test notification)";
+      }
+      if (statusEl) {
+        statusEl.textContent = "Enabled";
+        statusEl.className = "mono-sm text-ok";
+      }
+    } else if (perm === "denied") {
+      if (btn) {
+        btn.textContent = "Alerts: Blocked";
+        btn.disabled = true;
+        btn.title = "Notifications blocked in browser site settings";
+      }
+      if (statusEl) {
+        statusEl.textContent = "Blocked in browser";
+        statusEl.className = "mono-sm text-err";
+      }
+    } else {
+      if (btn) {
+        btn.textContent = "Enable Alerts";
+        btn.disabled = false;
+        btn.title = "Enable OS desktop notifications for incoming requests";
+      }
+      if (statusEl) {
+        statusEl.textContent = "Not enabled";
+        statusEl.className = "mono-sm";
+      }
+    }
+  }
+
+  async function showOsNotification(tag, title, body, data) {
+    if (!("Notification" in window) || Notification.permission !== "granted") {
+      return;
+    }
+    const opts = {
+      body,
+      icon: "./icon-192.png",
+      badge: "./icon-192.png",
+      tag,
+      renotify: true,
+      requireInteraction: true,
+      data: data || null,
+    };
+
+    if (swRegistration && typeof swRegistration.showNotification === "function") {
+      try {
+        await swRegistration.showNotification(title, opts);
+        return;
+      } catch (_) {}
+    }
+
+    try {
+      const prev = activeNotifications.get(tag);
+      if (prev) {
+        try {
+          prev.close();
+        } catch (_) {}
+      }
+      const n = new Notification(title, opts);
+      n.onclick = () => {
+        focusRelevantBanner(tag);
+        n.close();
+      };
+      n.onclose = () => {
+        if (activeNotifications.get(tag) === n) {
+          activeNotifications.delete(tag);
+        }
+      };
+      activeNotifications.set(tag, n);
+    } catch (_) {}
+  }
+
+  function closeOsNotification(tag) {
+    if (!tag) return;
+    const n = activeNotifications.get(tag);
+    if (n) {
+      activeNotifications.delete(tag);
+      try {
+        n.close();
+      } catch (_) {}
+    }
+    if (swRegistration && typeof swRegistration.getNotifications === "function") {
+      swRegistration
+        .getNotifications({ tag })
+        .then((list) => list.forEach((item) => item.close()))
+        .catch(() => {});
+    }
+  }
+
+  function closeAllOsNotifications() {
+    for (const n of activeNotifications.values()) {
+      try {
+        n.close();
+      } catch (_) {}
+    }
+    activeNotifications.clear();
+    if (swRegistration && typeof swRegistration.getNotifications === "function") {
+      swRegistration
+        .getNotifications()
+        .then((list) => list.forEach((item) => item.close()))
+        .catch(() => {});
+    }
+  }
+
+  function setDetailsOpenProgrammatic(el, wantOpen) {
+    if (!el) return;
+    const next = Boolean(wantOpen);
+    if (el.open === next) return;
+    programmaticToggleTargets.set(el, next);
+    el.open = next;
+  }
+
+  function syncToggleAllSectionsButton() {
+    const btn = $("btn-toggle-all-sections");
+    if (!btn) return;
+    const allOpen = TOP_SECTION_IDS.every((id) => Boolean($(id)?.open));
+    btn.setAttribute("aria-expanded", String(allOpen));
+    btn.textContent = allOpen ? "Collapse All Sections" : "Expand All Sections";
+  }
+
+  function applySectionDefaults() {
+    const hasBundle = Boolean(currentBundleInfo);
+    const hasKeys = heldKeys.length > 0;
+    const defaults = {
+      "section-account": !hasBundle || !wsAuthenticated || Boolean(activeEnroll),
+      "enroll-form-details": !hasBundle && !activeEnroll,
+      "section-keys": hasBundle && !hasKeys,
+      "add-key-details": !hasKeys,
+      "section-recovery": false,
+      "section-hosts": false,
+      "section-log": false,
+      "manual-bundle-details": false,
+    };
+
+    for (const id of ALL_DISCLOSURE_IDS) {
+      const el = $(id);
+      if (!el) continue;
+      const desired = Object.hasOwn(sectionOverrides, id)
+        ? Boolean(sectionOverrides[id])
+        : Boolean(defaults[id]);
+      setDetailsOpenProgrammatic(el, desired);
+    }
+    syncToggleAllSectionsButton();
   }
 
   function b64ToUint8Array(b64) {
@@ -201,10 +645,7 @@
         p,
       });
     }
-    const workerUrl = workerUrlPolicy
-      ? workerUrlPolicy.createScriptURL("./scrypt_worker.js")
-      : "./scrypt_worker.js";
-    const worker = new Worker(workerUrl);
+    const worker = new Worker(trustedWorkerUrl("./scrypt_worker.js"));
     try {
       return await new Promise((resolve, reject) => {
         worker.onmessage = (ev) => {
@@ -229,15 +670,30 @@
 
   async function initWasm() {
     const badge = $("wasm-engine-badge");
+    const settingsWasm = $("settings-wasm-status");
     try {
-      badge.textContent = "Loading WASM Engine...";
+      if (badge) {
+        badge.textContent = "Loading WASM Engine...";
+        badge.className = "badge badge-neutral";
+      }
+      if (settingsWasm) {
+        settingsWasm.textContent = "Loading...";
+        settingsWasm.className = "mono-sm";
+      }
       const eng = await loadRustClientWasm();
       wasmEngine = eng;
-      badge.textContent = `Engine: ${eng.type}`;
-      badge.className = "badge badge-ok";
+      if (badge) {
+        badge.textContent = `Engine: ${eng.type}`;
+        badge.className = "badge badge-ok hidden";
+      }
+      if (settingsWasm) {
+        settingsWasm.textContent = eng.type;
+        settingsWasm.className = "mono-sm text-ok";
+      }
       logEvent("info", `Initialized WebAssembly engine: ${eng.type}`);
       const restored = await restoreSavedState();
       await bootstrapDiscovery();
+      applySectionDefaults();
       if (restored && restored.shouldConnect && !pausedByOtherTab) {
         if (currentOperatorUrl() && certNeedsRenewal(currentBundleInfo)) {
           await maybeRenewUserCert(false);
@@ -245,8 +701,14 @@
         connectWebSocket();
       }
     } catch (err) {
-      badge.textContent = "WASM Load Failed";
-      badge.className = "badge badge-err";
+      if (badge) {
+        badge.textContent = "WASM Load Failed";
+        badge.className = "badge badge-err";
+      }
+      if (settingsWasm) {
+        settingsWasm.textContent = "Load Failed";
+        settingsWasm.className = "mono-sm text-err";
+      }
       logEvent("error", `Failed to load WASM engine: ${err.message || err}`);
     }
   }
@@ -358,6 +820,7 @@
     const status = vaultStore.getStatus();
     const headerBadge = $("storage-status-badge");
     const detailBadge = $("persistence-detail-badge");
+    const settingsStatus = $("settings-storage-status");
     const select = $("persistence-mode-select");
     const help = $("persistence-help-text");
 
@@ -373,6 +836,10 @@
       if (detailBadge) {
         detailBadge.textContent = "Memory Only (Insecure Context)";
         detailBadge.className = "badge badge-warn";
+      }
+      if (settingsStatus) {
+        settingsStatus.textContent = "Unavailable (Memory Only)";
+        settingsStatus.className = "mono-sm text-warn";
       }
       if (help) {
         help.textContent = `${status.reason}. Secrets stay in WASM memory only and clear on reload.`;
@@ -392,13 +859,17 @@
     if (status.mode === "persistent") {
       if (headerBadge) {
         headerBadge.textContent = savedTime ? "Vault: Encrypted" : "Vault: Ready";
-        headerBadge.className = savedTime ? "badge badge-ok" : "badge badge-neutral";
+        headerBadge.className = savedTime ? "badge badge-ok hidden" : "badge badge-neutral hidden";
       }
       if (detailBadge) {
         detailBadge.textContent = savedTime
           ? `Encrypted (Saved ${savedTime})`
           : "Encrypted IndexedDB";
         detailBadge.className = savedTime ? "badge badge-ok" : "badge badge-neutral";
+      }
+      if (settingsStatus) {
+        settingsStatus.textContent = savedTime ? `Encrypted (${savedTime})` : "Encrypted IndexedDB";
+        settingsStatus.className = savedTime ? "mono-sm text-ok" : "mono-sm";
       }
       if (help) {
         help.textContent =
@@ -415,6 +886,10 @@
           : "Tab-Only AES-GCM";
         detailBadge.className = "badge badge-warn";
       }
+      if (settingsStatus) {
+        settingsStatus.textContent = savedTime ? `Tab-Only (${savedTime})` : "Tab-Only AES-GCM";
+        settingsStatus.className = "mono-sm text-warn";
+      }
       if (help) {
         help.textContent =
           "Double-encrypted in sessionStorage. Survives F5 reloads in this tab and wipes automatically when the tab closes.";
@@ -427,6 +902,10 @@
       if (detailBadge) {
         detailBadge.textContent = "Memory Only";
         detailBadge.className = "badge badge-neutral";
+      }
+      if (settingsStatus) {
+        settingsStatus.textContent = "Memory Only (Ephemeral)";
+        settingsStatus.className = "mono-sm";
       }
       if (help) {
         help.textContent =
@@ -470,6 +949,7 @@
         soundAlert: $("sound-alert-chk").checked,
         genKeyComment: $("gen-key-comment-input").value.trim(),
         manualDetailsOpen: Boolean($("manual-bundle-details").open),
+        sectionOverrides: { ...sectionOverrides },
       },
       policies: {
         userId: currentBundleInfo ? currentBundleInfo.user_id : "",
@@ -592,8 +1072,19 @@
         if (typeof prefs.genKeyComment === "string" && prefs.genKeyComment.trim()) {
           $("gen-key-comment-input").value = prefs.genKeyComment.trim();
         }
-        if (typeof prefs.manualDetailsOpen === "boolean") {
-          $("manual-bundle-details").open = prefs.manualDetailsOpen;
+        sectionOverrides = {};
+        if (prefs.sectionOverrides && typeof prefs.sectionOverrides === "object") {
+          for (const id of ALL_DISCLOSURE_IDS) {
+            if (typeof prefs.sectionOverrides[id] === "boolean") {
+              sectionOverrides[id] = prefs.sectionOverrides[id];
+            }
+          }
+        }
+        if (
+          typeof prefs.manualDetailsOpen === "boolean" &&
+          !Object.hasOwn(sectionOverrides, "manual-bundle-details")
+        ) {
+          sectionOverrides["manual-bundle-details"] = prefs.manualDetailsOpen;
         }
 
         const conn = st.connection || {};
@@ -804,7 +1295,9 @@
       return;
     }
     const activeConn = Boolean(
-      wsConnected || reconnectTimer || (ws && ws.readyState === WebSocket.CONNECTING)
+      wsConnected ||
+        (keepaliveScheduler && keepaliveScheduler.has("ws_reconnect")) ||
+        (ws && ws.readyState === WebSocket.CONNECTING)
     );
     if (activeConn) {
       connBtn.classList.add("hidden");
@@ -937,7 +1430,9 @@
     const canPersist = vaultStore.isAvailable() && persistMode !== "memory";
 
     const badge = $("root-key-badge");
+    const summaryHint = $("account-summary-hint");
     const summaryBox = $("identity-summary-box");
+    const signOutRow = $("sign-out-row");
     const signOutBtn = $("btn-sign-out");
 
     if (hasBundle || hasRk) {
@@ -945,6 +1440,9 @@
       $("id-user-id").textContent = status.user_id || "-";
       $("id-user-pubkey").textContent = status.user_pubkey_token || "-";
       $("id-node-id").textContent = status.node_id || "(not enrolled)";
+      if (summaryHint) {
+        summaryHint.textContent = `${status.node_id || "(not enrolled)"} • ${status.user_id || ""}`;
+      }
       let rkStateLabel = "Loaded in WASM Memory (Ephemeral — clears on reload)";
       if (canPersist && persistMode === "persistent") {
         rkStateLabel = "Loaded (Encrypted in IndexedDB)";
@@ -963,11 +1461,17 @@
       }
     } else {
       summaryBox.classList.add("hidden");
+      if (summaryHint) {
+        summaryHint.textContent = "Not signed in";
+      }
       badge.textContent = "Not Signed In";
       badge.className = "badge badge-neutral";
     }
-    signOutBtn.classList.toggle("hidden", !(hasBundle || hasRk || hasKeys));
+    const showSignOut = Boolean(hasBundle || hasRk || hasKeys);
+    if (signOutRow) signOutRow.classList.toggle("hidden", !showSignOut);
+    signOutBtn.classList.toggle("hidden", !showSignOut);
     updateQuickConnButtons();
+    applySectionDefaults();
 
     $("btn-export-root-key").disabled = !hasRk;
     $("btn-mint-bundle").disabled = !hasRk;
@@ -1093,6 +1597,7 @@
       $("unlock-vault-status").textContent = "";
     }
     box.classList.remove("hidden");
+    setDetailsOpenProgrammatic($("section-account"), true);
   }
 
   async function cancelActiveEnrollment(reasonMsg) {
@@ -1141,6 +1646,7 @@
 
     hidePairingRequiredUI();
     $("btn-github-login").disabled = true;
+    setDetailsOpenProgrammatic($("section-account"), true);
     setEnrollProgressUI(true, "Discovering operator and initializing enrollment...", "", "");
 
     try {
@@ -1584,19 +2090,25 @@
     $("pairing-approver-card").classList.remove("hidden");
 
     playAlertBeep();
-    if ("Notification" in window && Notification.permission === "granted") {
-      try {
-        new Notification(`New Sshcast Device Pairing: ${req.node_name}`, {
-          body: `Verification Code: ${sasCode}\nOS: ${req.os_name || "unknown"}`,
-          tag: `pairing-${req.pairing_id}`,
-        });
-      } catch (_) {}
-    }
+    syncAttentionIndicators();
+    showOsNotification(
+      `pairing-${req.pairing_id}`,
+      `New Sshcast Device Pairing: ${req.node_name}`,
+      `Verification Code: ${sasCode}\nOS: ${req.os_name || "unknown"}`,
+      { kind: "pairing", pairingId: req.pairing_id }
+    );
+    renderPipWindow(true);
   }
 
   function hideApproverPairingBanner() {
+    const prevId = activeApproverPairing ? activeApproverPairing.pairing_id : "";
     activeApproverPairing = null;
     $("pairing-approver-card").classList.add("hidden");
+    if (prevId) {
+      closeOsNotification(`pairing-${prevId}`);
+    }
+    syncAttentionIndicators();
+    renderPipWindow(true);
   }
 
   function syncPairingApproverListener(idStatus, opUrl) {
@@ -1705,6 +2217,7 @@
       ? "Sealing encrypted pairing handoff..."
       : "Sending denial...";
     $("approver-pairing-status").className = "status-text";
+    renderPipWindow(true);
 
     try {
       let payload;
@@ -1766,6 +2279,7 @@
       $("approver-pairing-status").className = "status-text text-err";
       $("btn-approve-pairing").disabled = false;
       $("btn-deny-pairing").disabled = false;
+      renderPipWindow(true);
       logEvent("error", `Pairing response failed: ${err.message || err}`);
     }
   }
@@ -2045,6 +2559,8 @@
     zellijHosts = [];
     lastMintedBundle = "";
     lastMintedCommand = "";
+    sectionOverrides = {};
+    closeAllOsNotifications();
 
     $("bundle-input").value = "";
     $("root-key-import-input").value = "";
@@ -2067,8 +2583,10 @@
     }
     refreshKeysUI();
     renderPoliciesUI();
+    renderQueuePreview();
     updatePendingBadge();
     renderZellijHosts();
+    renderPipWindow(true);
 
     if (!fromOtherTab) {
       await vaultStore.wipeAll();
@@ -2093,7 +2611,16 @@
   // Coordinator WebSocket & SSH Signing Engine
   // =========================================================================
 
+  function updateReadyDotUI() {
+    const idleBox = $("sign-idle-box");
+    const dot = idleBox ? idleBox.firstElementChild : null;
+    if (dot && dot.classList && dot.classList.contains("ready-dot")) {
+      dot.classList.toggle("ready-dot-online", Boolean(wsAuthenticated));
+    }
+  }
+
   function updateConnBadge(state, detail) {
+    lastConnBadgeState = state;
     const badge = $("conn-status-badge");
     const sub = $("conn-detail-text");
     if (state === "connected") {
@@ -2112,7 +2639,10 @@
     if (sub && detail !== undefined) {
       sub.textContent = detail;
     }
+    updateReadyDotUI();
     updateQuickConnButtons();
+    renderAttentionFrame();
+    renderPipWindow(false);
   }
 
   function sendFrameB64(frameB64) {
@@ -2162,12 +2692,13 @@
     manualDisconnect = false;
     wantConnected = true;
     pausedByOtherTab = false;
+    initialZellijFetchedForSession = false;
     broadcastClaimActive();
     schedulePersistState(true);
 
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
+    if (keepaliveScheduler) {
+      keepaliveScheduler.clear("ws_reconnect");
+      keepaliveScheduler.clear("ws_heartbeat");
     }
     if (ws) {
       try {
@@ -2193,6 +2724,7 @@
       wsConnected = true;
       wsAuthenticated = false;
       reconnectAttempt = 0;
+      lastServerActivityMs = Date.now();
       const hs = wasmEngine.call({
         op: "build_auth_handshake_frame",
         now_unix_ms: Date.now(),
@@ -2207,14 +2739,16 @@
       }
       sendFrameB64(hs.frame_b64);
       sendStatusFrame();
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      heartbeatTimer = setInterval(() => {
-        sendStatusFrame();
-      }, 25000);
+      if (keepaliveScheduler) {
+        keepaliveScheduler.setRepeating("ws_heartbeat", WS_HEARTBEAT_INTERVAL_MS, () => {
+          sendStatusFrame();
+        });
+      }
     };
 
     ws.onmessage = (ev) => {
       if (!(ev.data instanceof ArrayBuffer)) return;
+      lastServerActivityMs = Date.now();
       const bytes = new Uint8Array(ev.data);
       const b64 = uint8ArrayToB64(bytes);
       const decoded = wasmEngine.call({
@@ -2237,14 +2771,16 @@
       const wasAuthed = wsAuthenticated;
       wsConnected = false;
       wsAuthenticated = false;
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
+      lastServerActivityMs = 0;
+      initialZellijFetchedForSession = false;
+      if (keepaliveScheduler) {
+        keepaliveScheduler.clear("ws_heartbeat");
       }
       updateConnBadge(
         "disconnected",
         `Closed (code ${ev.code}${ev.reason ? ": " + ev.reason : ""})`
       );
+      applySectionDefaults();
       logEvent("warn", `WebSocket disconnected (code ${ev.code}).`);
       if (!manualDisconnect) {
         if (!wasAuthed && currentOperatorUrl() && currentBundleInfo && currentBundleInfo.has_user_cert) {
@@ -2257,17 +2793,16 @@
   }
 
   function scheduleReconnect() {
-    if (manualDisconnect || reconnectTimer) return;
+    if (manualDisconnect || !keepaliveScheduler || keepaliveScheduler.has("ws_reconnect")) return;
     const delayMs = Math.min(1000 * Math.pow(1.6, reconnectAttempt), 15000);
     reconnectAttempt++;
     updateConnBadge(
       "connecting",
       `Reconnecting in ${(delayMs / 1000).toFixed(1)}s...`
     );
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
+    keepaliveScheduler.setOnce("ws_reconnect", delayMs, () => {
       connectWebSocket();
-    }, delayMs);
+    });
   }
 
   function disconnectWebSocket(opts) {
@@ -2277,16 +2812,14 @@
     manualDisconnect = true;
     wsConnected = false;
     wsAuthenticated = false;
+    lastServerActivityMs = 0;
+    initialZellijFetchedForSession = false;
     if (!preserveWantConnected) {
       wantConnected = false;
     }
-    if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
+    if (keepaliveScheduler) {
+      keepaliveScheduler.clear("ws_reconnect");
+      keepaliveScheduler.clear("ws_heartbeat");
     }
     if (ws) {
       try {
@@ -2296,6 +2829,7 @@
       ws = null;
     }
     updateConnBadge(badgeState, reason);
+    applySectionDefaults();
     if (!preserveWantConnected) {
       schedulePersistState(true);
       logEvent("info", "Disconnected from coordinator.");
@@ -2312,6 +2846,11 @@
             `Authenticated with coordinator as "${currentBundleInfo ? currentBundleInfo.node_id : "workstation"}" (${heldKeys.length} SSH key(s) advertised)`
           );
           sendStatusFrame();
+          applySectionDefaults();
+          if (!initialZellijFetchedForSession) {
+            initialZellijFetchedForSession = true;
+            requestZellijHosts(false);
+          }
         }
         const ts = new Date().toLocaleTimeString();
         updateConnBadge(
@@ -2328,12 +2867,15 @@
       case "cancel_sign_request": {
         const reqId = decoded.request_id;
         logEvent("info", `SignRequest ${reqId} cancelled by coordinator (handled elsewhere or timed out).`);
+        closeOsNotification(`sign-${reqId}`);
         pendingQueue = pendingQueue.filter((r) => r.request_id !== reqId);
         if (activePromptReq && activePromptReq.request_id === reqId) {
           activePromptReq = null;
           showNextPendingRequest();
         }
         updatePendingBadge();
+        renderQueuePreview();
+        renderPipWindow(true);
         break;
       }
       case "sign_request_invalid": {
@@ -2350,6 +2892,9 @@
           sendFrameB64(decoded.ack_frame_b64);
         }
         const req = decoded.request;
+        const nowMs = Date.now();
+        req.receivedAtMs = nowMs;
+        req.expiresAtMs = nowMs + SIGN_RESPONSE_WINDOW_MS;
         logEvent(
           "info",
           `Incoming SignRequest ${req.request_id} from ${req.verified_node_id}: tool="${req.primary_tool}" cmd="${req.primary_cmdline}" key=${req.key_fingerprint}`
@@ -2376,43 +2921,79 @@
         notifyUserOfSignRequest(req);
         if (!activePromptReq) {
           showNextPendingRequest();
+        } else {
+          renderQueuePreview();
+          renderPipWindow(true);
         }
         break;
       }
     }
   }
 
-  function playAlertBeep() {
-    if (!$("sound-alert-chk").checked) return;
+  function ensureAudioContext() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new Ctx();
+    }
+    if (sharedAudioCtx.state === "suspended" && typeof sharedAudioCtx.resume === "function") {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  }
+
+  function playChimeTone(ctx) {
     try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
+      const t = ctx.currentTime;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = "sine";
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.setValueAtTime(1174.66, ctx.currentTime + 0.09);
-      gain.gain.setValueAtTime(0.12, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.frequency.setValueAtTime(880, t);
+      osc.frequency.setValueAtTime(1174.66, t + 0.09);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.25);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+          gain.disconnect();
+        } catch (_) {}
+      };
+      osc.start(t);
+      osc.stop(t + 0.25);
+    } catch (_) {}
+  }
+
+  function playAlertBeep(forceTest) {
+    if (!forceTest && !$("sound-alert-chk").checked) return;
+    try {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+        ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === "running") {
+              playChimeTone(ctx);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      playChimeTone(ctx);
     } catch (_) {}
   }
 
   function notifyUserOfSignRequest(req) {
     playAlertBeep();
-    document.title = `(${pendingQueue.length + (activePromptReq ? 1 : 0)}) SSH Sign Request!`;
-    if ("Notification" in window && Notification.permission === "granted") {
-      try {
-        new Notification(`SSH Sign Request: ${req.primary_tool} @ ${req.verified_node_id}`, {
-          body: `${req.primary_cmdline}\nTarget user: ${req.target_username || "N/A"}\nKey: ${req.key_comment || req.key_fingerprint}`,
-          tag: req.request_id,
-        });
-      } catch (_) {}
-    }
+    syncAttentionIndicators();
+    showOsNotification(
+      `sign-${req.request_id}`,
+      `SSH Sign Request: ${req.primary_tool} @ ${req.verified_node_id}`,
+      `${req.primary_cmdline}\nTarget user: ${req.target_username || "N/A"}\nKey: ${req.key_comment || req.key_fingerprint}`,
+      { kind: "sign", requestId: req.request_id }
+    );
   }
 
   function updatePendingBadge() {
@@ -2422,8 +3003,81 @@
       badge.textContent = `${total} Pending`;
       badge.className = total > 0 ? "badge badge-warn" : "badge badge-neutral";
     }
-    if (total === 0) {
-      document.title = originalTitle;
+    syncAttentionIndicators();
+  }
+
+  function updateCountdownDisplay(barEl, textEl, expiresAtMs) {
+    if (!barEl && !textEl) return;
+    const remainingMs = Math.max(0, expiresAtMs - Date.now());
+    const remSec = Math.ceil(remainingMs / 1000);
+    if (barEl) {
+      barEl.max = SIGN_RESPONSE_WINDOW_MS;
+      barEl.value = Math.min(SIGN_RESPONSE_WINDOW_MS, remainingMs);
+      barEl.classList.toggle("countdown-urgent", remainingMs <= 15000);
+    }
+    if (textEl) {
+      textEl.textContent = `${remSec}s left`;
+    }
+  }
+
+  function renderQueuePreview() {
+    const el = $("req-queue-preview");
+    if (!el) return;
+    if (pendingQueue.length === 0) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    const items = pendingQueue
+      .slice(0, 3)
+      .map((r) => `${r.primary_tool} @ ${r.verified_node_id}`)
+      .join(" · ");
+    const extra = pendingQueue.length > 3 ? ` (+${pendingQueue.length - 3} more)` : "";
+    el.textContent = `Queued next (${pendingQueue.length}): ${items}${extra}`;
+    el.classList.remove("hidden");
+  }
+
+  function tickActiveRequestCountdown() {
+    const nowMs = Date.now();
+    if (pendingQueue.length > 0) {
+      const kept = [];
+      let droppedAny = false;
+      for (const q of pendingQueue) {
+        if (q.expiresAtMs && nowMs - q.expiresAtMs >= 2000) {
+          droppedAny = true;
+          closeOsNotification(`sign-${q.request_id}`);
+          logEvent("warn", `Queued SignRequest ${q.request_id} expired (60s coordinator window elapsed).`);
+        } else {
+          kept.push(q);
+        }
+      }
+      if (droppedAny) {
+        pendingQueue = kept;
+        updatePendingBadge();
+        renderQueuePreview();
+        renderPipWindow(true);
+      }
+    }
+
+    if (!activePromptReq) return;
+    const expiresAt = activePromptReq.expiresAtMs || nowMs + SIGN_RESPONSE_WINDOW_MS;
+    if (nowMs - expiresAt >= 2000) {
+      const expiredId = activePromptReq.request_id;
+      closeOsNotification(`sign-${expiredId}`);
+      logEvent("warn", `SignRequest ${expiredId} expired (60s coordinator window elapsed).`);
+      activePromptReq = null;
+      showNextPendingRequest();
+      return;
+    }
+
+    updateCountdownDisplay($("req-countdown-progress"), $("req-countdown-text"), expiresAt);
+    if (pipWindow && !pipWindow.closed) {
+      const pipDoc = pipWindow.document;
+      updateCountdownDisplay(
+        pipDoc.getElementById("pip-countdown-progress"),
+        pipDoc.getElementById("pip-countdown-text"),
+        expiresAt
+      );
     }
   }
 
@@ -2434,7 +3088,9 @@
       activePromptReq = null;
       modal.classList.add("hidden");
       idleBox.classList.remove("hidden");
+      renderQueuePreview();
       updatePendingBadge();
+      renderPipWindow(true);
       return;
     }
     activePromptReq = pendingQueue.shift();
@@ -2485,11 +3141,394 @@
       approveBtns.forEach((b) => (b.disabled = false));
     }
 
-    $("btn-approve-tool-15m").textContent = `Approve '${r.primary_tool}' on ${r.verified_node_id} (15m)`;
+    $("btn-approve-tool-15m-label").textContent = `Approve '${r.primary_tool}' on ${r.verified_node_id} (15m)`;
     $("btn-approve-host-15m").textContent = `Approve ALL on ${r.verified_node_id} (15m)`;
+
+    updateCountdownDisplay(
+      $("req-countdown-progress"),
+      $("req-countdown-text"),
+      r.expiresAtMs || Date.now() + SIGN_RESPONSE_WINDOW_MS
+    );
+    renderQueuePreview();
 
     idleBox.classList.add("hidden");
     modal.classList.remove("hidden");
+    renderPipWindow(true);
+  }
+
+  function approveActiveOnce() {
+    if (!activePromptReq || !activePromptReq.has_matching_key) return;
+    const reqId = activePromptReq.request_id;
+    activePromptReq = null;
+    closeOsNotification(`sign-${reqId}`);
+    executeSignDecision(reqId, true);
+    showNextPendingRequest();
+  }
+
+  function approveActiveTool15m() {
+    if (!activePromptReq || !activePromptReq.has_matching_key) return;
+    const req = activePromptReq;
+    activePromptReq = null;
+    closeOsNotification(`sign-${req.request_id}`);
+    addApprovalPolicy(req.verified_node_id, req.primary_tool);
+    executeSignDecision(req.request_id, true);
+    showNextPendingRequest();
+  }
+
+  function approveActiveHost15m() {
+    if (!activePromptReq || !activePromptReq.has_matching_key) return;
+    const req = activePromptReq;
+    activePromptReq = null;
+    closeOsNotification(`sign-${req.request_id}`);
+    addApprovalPolicy(req.verified_node_id, "*");
+    executeSignDecision(req.request_id, true);
+    showNextPendingRequest();
+  }
+
+  function denyActiveRequest() {
+    if (!activePromptReq) return;
+    const reqId = activePromptReq.request_id;
+    activePromptReq = null;
+    closeOsNotification(`sign-${reqId}`);
+    executeSignDecision(reqId, false);
+    showNextPendingRequest();
+  }
+
+  function isSettingsPopoverOpen() {
+    const pop = $("settings-popover");
+    if (!pop) return false;
+    try {
+      if (pop.matches(":popover-open")) return true;
+    } catch (_) {}
+    return pop.classList.contains("popover-open-fallback");
+  }
+
+  function hasOpenModalDialog() {
+    return Boolean(
+      ($("dialog-reset-root-key") && $("dialog-reset-root-key").open) ||
+        ($("dialog-export-root-key") && $("dialog-export-root-key").open)
+    );
+  }
+
+  function handleApprovalShortcut(ev) {
+    if (!activePromptReq) return;
+    if (hasOpenModalDialog()) return;
+    const target = ev.target;
+    const tag = target && target.tagName ? target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (ev.ctrlKey || ev.metaKey) return;
+
+    const key = String(ev.key || "").toLowerCase();
+    if (ev.altKey && key === "a") {
+      if (activePromptReq.has_matching_key) {
+        ev.preventDefault();
+        approveActiveOnce();
+      }
+    } else if (ev.altKey && key === "t") {
+      if (activePromptReq.has_matching_key) {
+        ev.preventDefault();
+        approveActiveTool15m();
+      }
+    } else if (
+      (ev.altKey && key === "d") ||
+      (!ev.altKey && key === "escape" && !isSettingsPopoverOpen())
+    ) {
+      ev.preventDefault();
+      denyActiveRequest();
+    }
+  }
+
+  function isPipSupported() {
+    return Boolean(
+      window.documentPictureInPicture &&
+        typeof window.documentPictureInPicture.requestWindow === "function"
+    );
+  }
+
+  function syncPopoutButtonUI() {
+    const btn = $("btn-popout-pip");
+    if (!btn) return;
+    if (!isPipSupported()) {
+      btn.classList.add("hidden");
+      return;
+    }
+    btn.classList.remove("hidden");
+    const open = Boolean(pipWindow && !pipWindow.closed);
+    btn.textContent = open ? "Close Pop-Out" : "Pop Out";
+  }
+
+  function makePipEl(doc, tag, className, text) {
+    const el = doc.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function addPipKvRow(doc, grid, label, value) {
+    grid.appendChild(makePipEl(doc, "div", "kv-key", label));
+    grid.appendChild(makePipEl(doc, "div", "kv-val", value));
+  }
+
+  function renderPipWindow(force) {
+    if (!pipWindow || pipWindow.closed) return;
+    const doc = pipWindow.document;
+    const renderKey = JSON.stringify({
+      conn: lastConnBadgeState,
+      node: currentBundleInfo ? currentBundleInfo.node_id : "",
+      pairing: activeApproverPairing ? activeApproverPairing.pairing_id : "",
+      pairingBusy: activeApproverPairing ? Boolean($("btn-approve-pairing")?.disabled) : false,
+      req: activePromptReq ? activePromptReq.request_id : "",
+      queueLen: pendingQueue.length,
+      keysLen: heldKeys.length,
+      policies: approvalPolicies.map((p) => p.id).join(","),
+    });
+    if (!force && renderKey === pipLastRenderKey) {
+      if (activePromptReq) {
+        updateCountdownDisplay(
+          doc.getElementById("pip-countdown-progress"),
+          doc.getElementById("pip-countdown-text"),
+          activePromptReq.expiresAtMs || Date.now() + SIGN_RESPONSE_WINDOW_MS
+        );
+      }
+      return;
+    }
+    pipLastRenderKey = renderKey;
+    doc.body.textContent = "";
+
+    const header = makePipEl(doc, "div", "pip-header");
+    const brand = makePipEl(doc, "div", "pip-brand");
+    const connBadge = makePipEl(doc, "span", "badge");
+    if (lastConnBadgeState === "connected") {
+      connBadge.classList.add("badge-ok");
+      connBadge.textContent = "Connected";
+    } else if (lastConnBadgeState === "connecting") {
+      connBadge.classList.add("badge-warn");
+      connBadge.textContent = "Connecting";
+    } else if (lastConnBadgeState === "paused") {
+      connBadge.classList.add("badge-warn");
+      connBadge.textContent = "Paused";
+    } else {
+      connBadge.classList.add("badge-neutral");
+      connBadge.textContent = "Disconnected";
+    }
+    brand.appendChild(connBadge);
+    brand.appendChild(
+      makePipEl(
+        doc,
+        "span",
+        "pip-node-label",
+        currentBundleInfo ? currentBundleInfo.node_id : "Not signed in"
+      )
+    );
+    const focusBtn = makePipEl(doc, "button", "btn btn-sm", "Focus App");
+    focusBtn.type = "button";
+    focusBtn.addEventListener("click", () => focusRelevantBanner(""));
+    header.appendChild(brand);
+    header.appendChild(focusBtn);
+    doc.body.appendChild(header);
+
+    if (activeApproverPairing) {
+      const p = activeApproverPairing;
+      const card = makePipEl(doc, "div", "pip-card pip-pairing");
+      card.appendChild(makePipEl(doc, "div", "pip-title", "New Device Pairing Request"));
+      const grid = makePipEl(doc, "div", "pip-kv");
+      addPipKvRow(doc, grid, "Device:", p.node_name || "(unknown)");
+      addPipKvRow(doc, grid, "OS:", p.os_name || "(unknown)");
+      addPipKvRow(doc, grid, "GitHub:", p.github_login ? `@${p.github_login}` : "(unknown)");
+      addPipKvRow(doc, grid, "SAS Code:", $("approver-req-sas")?.textContent || "---");
+      card.appendChild(grid);
+
+      const busy = Boolean($("btn-approve-pairing")?.disabled);
+      const row = makePipEl(doc, "div", "row mt-0");
+      const appBtn = makePipEl(doc, "button", "btn btn-sm btn-success", "Approve Pairing");
+      appBtn.type = "button";
+      appBtn.disabled = busy;
+      appBtn.addEventListener("click", () => respondToActivePairing(true));
+      const denyBtn = makePipEl(doc, "button", "btn btn-sm btn-danger", "Deny");
+      denyBtn.type = "button";
+      denyBtn.disabled = busy;
+      denyBtn.addEventListener("click", () => respondToActivePairing(false));
+      row.appendChild(appBtn);
+      row.appendChild(denyBtn);
+      card.appendChild(row);
+      doc.body.appendChild(card);
+      return;
+    }
+
+    if (activePromptReq) {
+      const r = activePromptReq;
+      const card = makePipEl(doc, "div", "pip-card pip-alert");
+      const titleRow = makePipEl(doc, "div", "row row-between mt-0 mb-6");
+      titleRow.appendChild(makePipEl(doc, "div", "pip-title m-0", "SSH Sign Request"));
+      if (pendingQueue.length > 0) {
+        titleRow.appendChild(makePipEl(doc, "span", "badge badge-warn", `+${pendingQueue.length} queued`));
+      }
+      card.appendChild(titleRow);
+
+      const cdWrap = makePipEl(doc, "div", "countdown-wrap");
+      const cdMeta = makePipEl(doc, "div", "countdown-meta");
+      cdMeta.appendChild(makePipEl(doc, "span", "", "Approval window"));
+      const cdText = makePipEl(doc, "span", "mono-sm", "");
+      cdText.id = "pip-countdown-text";
+      cdMeta.appendChild(cdText);
+      const cdBar = makePipEl(doc, "progress", "countdown-bar");
+      cdBar.id = "pip-countdown-progress";
+      cdBar.max = SIGN_RESPONSE_WINDOW_MS;
+      cdWrap.appendChild(cdMeta);
+      cdWrap.appendChild(cdBar);
+      card.appendChild(cdWrap);
+
+      if (!r.has_matching_key) {
+        card.appendChild(
+          makePipEl(
+            doc,
+            "div",
+            "status-text text-err missing-key-warn",
+            "Matching SSH private key not loaded in WASM agent."
+          )
+        );
+      }
+
+      const fullCmd = r.primary_cmdline || r.cmdline || r.comm;
+      const grid = makePipEl(doc, "div", "pip-kv");
+      addPipKvRow(doc, grid, "Host:", r.verified_node_id || r.hostname);
+      addPipKvRow(
+        doc,
+        grid,
+        "User:",
+        r.is_userauth_request ? r.target_username || "(unknown)" : "Raw Challenge"
+      );
+      addPipKvRow(doc, grid, "Tool:", r.primary_tool);
+      addPipKvRow(doc, grid, "Cmd:", fullCmd);
+      addPipKvRow(doc, grid, "CWD:", r.cwd || "(unknown)");
+      addPipKvRow(doc, grid, "Proc:", `${r.comm} (pid=${r.pid})`);
+      addPipKvRow(doc, grid, "Key:", r.key_comment || r.key_fingerprint);
+      if (r.ancestors && r.ancestors.length > 0) {
+        const ancSummary = r.ancestors
+          .slice(0, 3)
+          .map((a) => `${a.comm}[${a.pid}]`)
+          .join(" <- ");
+        addPipKvRow(doc, grid, "Ancestry:", ancSummary);
+      }
+      card.appendChild(grid);
+
+      const row = makePipEl(doc, "div", "row mt-0");
+      const bOnce = makePipEl(doc, "button", "btn btn-sm btn-success", "Approve Once");
+      bOnce.type = "button";
+      bOnce.disabled = !r.has_matching_key;
+      bOnce.addEventListener("click", approveActiveOnce);
+
+      const bTool = makePipEl(doc, "button", "btn btn-sm btn-primary", `${r.primary_tool} (15m)`);
+      bTool.type = "button";
+      bTool.disabled = !r.has_matching_key;
+      bTool.addEventListener("click", approveActiveTool15m);
+
+      const bHost = makePipEl(doc, "button", "btn btn-sm", `${r.verified_node_id} (15m)`);
+      bHost.type = "button";
+      bHost.disabled = !r.has_matching_key;
+      bHost.addEventListener("click", approveActiveHost15m);
+
+      const bDeny = makePipEl(doc, "button", "btn btn-sm btn-danger", "Deny");
+      bDeny.type = "button";
+      bDeny.addEventListener("click", denyActiveRequest);
+
+      row.appendChild(bOnce);
+      row.appendChild(bTool);
+      row.appendChild(bHost);
+      row.appendChild(bDeny);
+      card.appendChild(row);
+      doc.body.appendChild(card);
+
+      updateCountdownDisplay(
+        cdBar,
+        cdText,
+        r.expiresAtMs || Date.now() + SIGN_RESPONSE_WINDOW_MS
+      );
+      return;
+    }
+
+    const idleCard = makePipEl(doc, "div", "pip-card");
+    const idleBar = makePipEl(doc, "div", "sign-idle-bar muted");
+    const dot = makePipEl(
+      doc,
+      "span",
+      wsAuthenticated ? "ready-dot ready-dot-online" : "ready-dot"
+    );
+    idleBar.appendChild(dot);
+    idleBar.appendChild(
+      makePipEl(
+        doc,
+        "span",
+        "",
+        wsAuthenticated
+          ? `Listening (${heldKeys.length} SSH key(s) loaded)`
+          : "Waiting for connection..."
+      )
+    );
+    idleCard.appendChild(idleBar);
+
+    if (approvalPolicies.length > 0) {
+      const polTitle = makePipEl(doc, "div", "muted mt-10 mb-4", "Active 15m auto-approve rules:");
+      idleCard.appendChild(polTitle);
+      const now = Date.now();
+      for (const pol of approvalPolicies) {
+        const remSec = Math.max(0, Math.ceil((pol.expiresAtMs - now) / 1000));
+        const pRow = makePipEl(doc, "div", "pip-policy-row");
+        pRow.appendChild(
+          makePipEl(
+            doc,
+            "span",
+            "",
+            `${pol.host} • ${pol.tool === "*" ? "ALL (*)" : pol.tool} (${Math.floor(remSec / 60)}m)`
+          )
+        );
+        const rev = makePipEl(doc, "button", "btn btn-sm btn-danger", "Revoke");
+        rev.type = "button";
+        rev.addEventListener("click", () => {
+          approvalPolicies = approvalPolicies.filter((item) => item.id !== pol.id);
+          renderPoliciesUI();
+          schedulePersistState(true);
+        });
+        pRow.appendChild(rev);
+        idleCard.appendChild(pRow);
+      }
+    }
+    doc.body.appendChild(idleCard);
+  }
+
+  async function togglePipWindow() {
+    if (!isPipSupported()) return;
+    if (pipWindow && !pipWindow.closed) {
+      pipWindow.close();
+      return;
+    }
+    try {
+      const win = await window.documentPictureInPicture.requestWindow({
+        width: 420,
+        height: 360,
+      });
+      pipWindow = win;
+      pipLastRenderKey = "";
+      const doc = win.document;
+      doc.title = "Sshcast Monitor";
+      const link = doc.createElement("link");
+      link.rel = "stylesheet";
+      link.href = new URL("./styles.css", window.location.href).href;
+      doc.head.appendChild(link);
+      doc.body.className = "pip-body";
+      win.addEventListener("keydown", handleApprovalShortcut);
+      win.addEventListener("pagehide", () => {
+        if (pipWindow === win) {
+          pipWindow = null;
+          pipLastRenderKey = "";
+          syncPopoutButtonUI();
+        }
+      });
+      syncPopoutButtonUI();
+      renderPipWindow(true);
+    } catch (err) {
+      logEvent("warn", `Could not open Pop-Out window: ${err.message || err}`);
+    }
   }
 
   function executeSignDecision(requestId, approved) {
@@ -2552,6 +3591,10 @@
   function renderPoliciesUI() {
     const now = Date.now();
     approvalPolicies = approvalPolicies.filter((p) => p.expiresAtMs > now);
+    const polSec = $("policies-section");
+    if (polSec) {
+      polSec.classList.toggle("hidden", approvalPolicies.length === 0);
+    }
     const tbody = $("policies-tbody");
     if (!tbody) return;
     tbody.textContent = "";
@@ -2563,6 +3606,7 @@
       td.textContent = "No active 15-minute auto-approve rules.";
       tr.appendChild(td);
       tbody.appendChild(tr);
+      renderPipWindow(false);
       return;
     }
     for (const p of approvalPolicies) {
@@ -2603,6 +3647,7 @@
       tr.appendChild(tdAct);
       tbody.appendChild(tr);
     }
+    renderPipWindow(false);
   }
 
   function refreshKeysUI() {
@@ -2747,6 +3792,12 @@
 
   function renderZellijHosts() {
     const tbody = $("zellij-hosts-tbody");
+    const hostsBadge = $("hosts-count-badge");
+    const onlineCount = (zellijHosts || []).length;
+    if (hostsBadge) {
+      hostsBadge.textContent = `${onlineCount} Online`;
+      hostsBadge.className = onlineCount > 0 ? "badge badge-ok" : "badge badge-neutral";
+    }
     if (!tbody) return;
     tbody.textContent = "";
     if (!zellijHosts || zellijHosts.length === 0) {
@@ -2796,15 +3847,52 @@
     }
   }
 
+  function probeConnectionOnWake() {
+    syncNotificationUI();
+    maybeRenewUserCert(false);
+    if (!wantConnected || pausedByOtherTab || manualDisconnect || !currentBundleInfo) {
+      return;
+    }
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      connectWebSocket();
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      if (lastServerActivityMs > 0 && Date.now() - lastServerActivityMs > WS_STALE_TIMEOUT_MS) {
+        logEvent("warn", "WebSocket connection stale after sleep/offline; reconnecting...");
+        lastServerActivityMs = 0;
+        connectWebSocket();
+      } else if (!lastServerActivityMs || Date.now() - lastServerActivityMs > WS_WAKE_PROBE_MS) {
+        sendStatusFrame();
+      }
+    }
+  }
+
   function wireEvents() {
+    keepaliveScheduler = createKeepaliveScheduler();
+
     const markActivity = () => {
       lastInputEpochMs = Date.now();
     };
+    const unlockAudioOnce = () => {
+      ensureAudioContext();
+    };
+    window.addEventListener("pointerdown", unlockAudioOnce, { once: true, passive: true });
+    window.addEventListener("keydown", unlockAudioOnce, { once: true, passive: true });
     window.addEventListener("mousemove", markActivity, { passive: true });
     window.addEventListener("keydown", markActivity, { passive: true });
     window.addEventListener("click", markActivity, { passive: true });
+    window.addEventListener("keydown", handleApprovalShortcut);
 
     window.addEventListener("beforeunload", () => {
+      if (pipWindow && !pipWindow.closed) {
+        try {
+          pipWindow.close();
+        } catch (_) {}
+      }
+      if (keepaliveScheduler) {
+        keepaliveScheduler.destroy();
+      }
       if (activeEnroll) {
         closeEnrollPopup();
         try {
@@ -2819,6 +3907,87 @@
           });
         } catch (_) {}
       }
+    });
+
+    // PWA Install prompt
+    window.addEventListener("beforeinstallprompt", (ev) => {
+      ev.preventDefault();
+      deferredInstallPrompt = ev;
+      $("btn-install-pwa")?.classList.remove("hidden");
+    });
+    window.addEventListener("appinstalled", () => {
+      deferredInstallPrompt = null;
+      $("btn-install-pwa")?.classList.add("hidden");
+      logEvent("ok", "Installed Sshcast Browser Workstation as a standalone PWA.");
+    });
+    $("btn-install-pwa")?.addEventListener("click", async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      try {
+        await deferredInstallPrompt.userChoice;
+      } catch (_) {}
+      deferredInstallPrompt = null;
+      $("btn-install-pwa")?.classList.add("hidden");
+    });
+
+    // Settings popover & fallback
+    const settingsBtn = $("btn-settings-popover");
+    const settingsPop = $("settings-popover");
+    if (settingsBtn && settingsPop) {
+      if (Object.hasOwn(HTMLElement.prototype, "popover")) {
+        settingsPop.addEventListener("toggle", (ev) => {
+          settingsBtn.setAttribute("aria-expanded", String(ev.newState === "open"));
+        });
+      } else {
+        settingsBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const isOpen = settingsPop.classList.toggle("popover-open-fallback");
+          settingsBtn.setAttribute("aria-expanded", String(isOpen));
+        });
+        document.addEventListener("click", (ev) => {
+          if (
+            settingsPop.classList.contains("popover-open-fallback") &&
+            !settingsPop.contains(ev.target) &&
+            ev.target !== settingsBtn
+          ) {
+            settingsPop.classList.remove("popover-open-fallback");
+            settingsBtn.setAttribute("aria-expanded", "false");
+          }
+        });
+        document.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape" && settingsPop.classList.contains("popover-open-fallback")) {
+            settingsPop.classList.remove("popover-open-fallback");
+            settingsBtn.setAttribute("aria-expanded", "false");
+          }
+        });
+      }
+    }
+
+    $("btn-test-chime")?.addEventListener("click", () => {
+      playAlertBeep(true);
+    });
+
+    $("btn-toggle-all-sections")?.addEventListener("click", () => {
+      const expand = $("btn-toggle-all-sections").getAttribute("aria-expanded") !== "true";
+      for (const id of TOP_SECTION_IDS) {
+        sectionOverrides[id] = expand;
+        setDetailsOpenProgrammatic($(id), expand);
+      }
+      if (expand && wsAuthenticated) {
+        requestZellijHosts(false);
+      }
+      syncToggleAllSectionsButton();
+      schedulePersistState(true);
+    });
+
+    $("btn-popout-pip")?.addEventListener("click", () => {
+      togglePipWindow();
+    });
+
+    $("btn-clear-log")?.addEventListener("click", () => {
+      const logBox = $("event-log");
+      if (logBox) logBox.textContent = "";
+      updateLogCountBadge();
     });
 
     // GitHub OAuth & Pairing / Recovery events
@@ -2975,9 +4144,25 @@
       });
     }
 
-    $("manual-bundle-details").addEventListener("toggle", () => {
-      schedulePersistState(true);
-    });
+    for (const id of ALL_DISCLOSURE_IDS) {
+      const el = $(id);
+      if (!el) continue;
+      el.addEventListener("toggle", () => {
+        if (programmaticToggleTargets.has(el)) {
+          const expected = programmaticToggleTargets.get(el);
+          programmaticToggleTargets.delete(el);
+          if (el.open === expected) {
+            return;
+          }
+        }
+        sectionOverrides[id] = Boolean(el.open);
+        if (id === "section-hosts" && el.open && wsAuthenticated) {
+          requestZellijHosts(false);
+        }
+        syncToggleAllSectionsButton();
+        schedulePersistState(true);
+      });
+    }
 
     // Header controls & notifications
     $("force-active-chk").addEventListener("change", () => {
@@ -2985,7 +4170,10 @@
       schedulePersistState(true);
     });
 
-    $("sound-alert-chk").addEventListener("change", () => {
+    $("sound-alert-chk").addEventListener("change", (ev) => {
+      if (ev.target.checked) {
+        ensureAudioContext();
+      }
       schedulePersistState(true);
     });
 
@@ -2994,7 +4182,17 @@
         logEvent("warn", "Browser desktop notifications are not supported in this context.");
         return;
       }
+      if (Notification.permission === "granted") {
+        await showOsNotification(
+          "sshcast-test",
+          "Sshcast Alerts Active",
+          "Incoming SSH signing and pairing requests will surface this alert.",
+          { kind: "test" }
+        );
+        return;
+      }
       const perm = await Notification.requestPermission();
+      syncNotificationUI();
       logEvent("info", `Desktop notification permission: ${perm}`);
     });
 
@@ -3024,39 +4222,10 @@
     });
 
     // Signing approvals
-    $("btn-approve-once").addEventListener("click", () => {
-      if (!activePromptReq) return;
-      const reqId = activePromptReq.request_id;
-      activePromptReq = null;
-      executeSignDecision(reqId, true);
-      showNextPendingRequest();
-    });
-
-    $("btn-approve-tool-15m").addEventListener("click", () => {
-      if (!activePromptReq) return;
-      const req = activePromptReq;
-      activePromptReq = null;
-      addApprovalPolicy(req.verified_node_id, req.primary_tool);
-      executeSignDecision(req.request_id, true);
-      showNextPendingRequest();
-    });
-
-    $("btn-approve-host-15m").addEventListener("click", () => {
-      if (!activePromptReq) return;
-      const req = activePromptReq;
-      activePromptReq = null;
-      addApprovalPolicy(req.verified_node_id, "*");
-      executeSignDecision(req.request_id, true);
-      showNextPendingRequest();
-    });
-
-    $("btn-deny-req").addEventListener("click", () => {
-      if (!activePromptReq) return;
-      const reqId = activePromptReq.request_id;
-      activePromptReq = null;
-      executeSignDecision(reqId, false);
-      showNextPendingRequest();
-    });
+    $("btn-approve-once").addEventListener("click", approveActiveOnce);
+    $("btn-approve-tool-15m").addEventListener("click", approveActiveTool15m);
+    $("btn-approve-host-15m").addEventListener("click", approveActiveHost15m);
+    $("btn-deny-req").addEventListener("click", denyActiveRequest);
 
     $("btn-refresh-zellij").addEventListener("click", () => {
       requestZellijHosts(true);
@@ -3072,7 +4241,7 @@
             currentBundleInfo &&
             currentBundleInfo.node_id &&
             currentBundleInfo.node_id === msg.nodeId &&
-            (ws || reconnectTimer)
+            (ws || (keepaliveScheduler && keepaliveScheduler.has("ws_reconnect")))
           ) {
             pausedByOtherTab = true;
             disconnectWebSocket({
@@ -3091,11 +4260,24 @@
       });
     }
 
-    policyCleanupTimer = setInterval(() => {
+    keepaliveScheduler.setRepeating("ui_second_tick", 1000, () => {
       if (approvalPolicies.length > 0) {
         renderPoliciesUI();
       }
-    }, 1000);
+      tickActiveRequestCountdown();
+      if (
+        wsConnected &&
+        wsAuthenticated &&
+        wantConnected &&
+        !pausedByOtherTab &&
+        lastServerActivityMs > 0 &&
+        Date.now() - lastServerActivityMs > WS_STALE_TIMEOUT_MS
+      ) {
+        logEvent("warn", "Coordinator heartbeat stalled (>65s); reconnecting WebSocket...");
+        lastServerActivityMs = 0;
+        connectWebSocket();
+      }
+    });
 
     certRenewInterval = setInterval(() => {
       maybeRenewUserCert(false);
@@ -3103,12 +4285,22 @@
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
-        maybeRenewUserCert(false);
+        probeConnectionOnWake();
       }
+    });
+
+    window.addEventListener("online", () => {
+      logEvent("info", "Browser network came back online; checking workstation connection...");
+      probeConnectionOnWake();
     });
   }
 
   window.addEventListener("DOMContentLoaded", () => {
+    syncNotificationUI();
+    syncPopoutButtonUI();
+    renderAttentionFrame();
+    updateLogCountBadge();
+    registerServiceWorker();
     wireEvents();
     initWasm();
   });
