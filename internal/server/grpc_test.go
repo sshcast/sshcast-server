@@ -3,8 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
@@ -26,13 +24,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func keypair(seedByte byte) (ed25519.PublicKey, ed25519.PrivateKey) {
-	seed := bytes.Repeat([]byte{seedByte}, ed25519.SeedSize)
-	priv := ed25519.NewKeyFromSeed(seed)
-	return priv.Public().(ed25519.PublicKey), priv
+func keypair(seedByte byte) ([]byte, *auth.PrivateKey) {
+	priv, err := auth.NewHybridPrivateKeyFromMasterSeed(bytes.Repeat([]byte{seedByte}, auth.V2MasterSeedSize))
+	if err != nil {
+		panic(err)
+	}
+	return priv.PublicKeyBytes(), priv
 }
 
-func makeSignedGrantAndAuth(t *testing.T, userPriv ed25519.PrivateKey, nodePub ed25519.PublicKey, nodePriv ed25519.PrivateKey, nodeID string, role sshcastv1.NodeRole) (*sshcastv1.NodeGrant, *sshcastv1.NodeAuth) {
+func legacyKeypair(seedByte byte) ([]byte, *auth.PrivateKey) {
+	priv, err := auth.NewEd25519PrivateKey(bytes.Repeat([]byte{seedByte}, 32))
+	if err != nil {
+		panic(err)
+	}
+	return priv.PublicKeyBytes(), priv
+}
+
+func makeSignedGrantAndAuth(t *testing.T, userPriv *auth.PrivateKey, nodePub []byte, nodePriv *auth.PrivateKey, nodeID string, role sshcastv1.NodeRole) (*sshcastv1.NodeGrant, *sshcastv1.NodeAuth) {
 	t.Helper()
 	grant := &sshcastv1.NodeGrant{
 		NodeId:          nodeID,
@@ -61,12 +69,10 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	relayPub, relayPriv := keypair(0x31)
 
 	cfg := config.Default()
-	cfg.AllowAnyUser = false
-	cfg.AllowedUserPubkeys = []string{"sc_pub_" + auth.DeriveUserID(userPub)[5:]} // test compile fallback below
-	cfg.AllowedUserPubkeys = nil
 	cfg.AllowAnyUser = true
 	cfg.SignAckTimeoutMs = 120
 	cfg.SignResponseTimeoutMs = 5000
+	_ = userPub
 
 	reg := hub.NewRegistry(cfg.SignAckTimeout(), cfg.SignResponseTimeout())
 	srv := New(cfg, reg)
@@ -552,7 +558,11 @@ func TestOperatorSignedUserCertAuthorization(t *testing.T) {
 	relayPub, relayPriv := keypair(0x93)
 
 	cfg := config.Default()
-	cfg.TrustedOperatorPubkeys = []string{"sc_op_pub_" + hex.EncodeToString(opPub)}
+	opTok, err := auth.FormatOperatorPubKeyToken(opPub)
+	if err != nil {
+		t.Fatalf("FormatOperatorPubKeyToken: %v", err)
+	}
+	cfg.TrustedOperatorPubkeys = []string{opTok}
 	if err := cfg.CompileAllowedKeys(); err != nil {
 		t.Fatalf("CompileAllowedKeys: %v", err)
 	}
@@ -748,7 +758,7 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 	}
 
 	// 5. Connect 2 relays; 3rd relay fails with ResourceExhausted.
-	connectRelay := func(nodeID string, pub ed25519.PublicKey, priv ed25519.PrivateKey) (sshcastv1.SshcastService_ConnectRelayClient, *sshcastv1.NodeGrant, *sshcastv1.NodeAuth, error) {
+	connectRelay := func(nodeID string, pub []byte, priv *auth.PrivateKey) (sshcastv1.SshcastService_ConnectRelayClient, *sshcastv1.NodeGrant, *sshcastv1.NodeAuth, error) {
 		grant, authMsg := makeSignedGrantAndAuth(t, userPriv, pub, priv, nodeID, sshcastv1.NodeRole_NODE_ROLE_RELAY)
 		rs, err := client.ConnectRelay(ctx)
 		if err != nil {
@@ -887,5 +897,87 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 	}
 	if resp := <-firstRespCh; !resp.GetApproved() {
 		t.Fatalf("expected first Sign RPC to be approved, got %+v", resp)
+	}
+}
+
+func TestProtocolV2AllowlistAndLegacyEd25519Policy(t *testing.T) {
+	v2UserPub, v2UserPriv := keypair(0xb1)
+	v2RelayPub, v2RelayPriv := keypair(0xb2)
+	v1UserPub, v1UserPriv := legacyKeypair(0xc1)
+	v1RelayPub, v1RelayPriv := legacyKeypair(0xc2)
+
+	v2UserTok, err := auth.FormatUserPubKeyToken(v2UserPub)
+	if err != nil {
+		t.Fatalf("FormatUserPubKeyToken v2: %v", err)
+	}
+	v1UserTok, err := auth.FormatUserPubKeyToken(v1UserPub)
+	if err != nil {
+		t.Fatalf("FormatUserPubKeyToken v1: %v", err)
+	}
+
+	startServer := func(allowLegacy bool) (sshcastv1.SshcastServiceClient, func()) {
+		cfg := config.Default()
+		cfg.AllowAnyUser = false
+		cfg.AllowLegacyEd25519 = allowLegacy
+		cfg.AllowedUserPubkeys = []string{v2UserTok, v1UserTok}
+		if err := cfg.CompileAllowedKeys(); err != nil {
+			t.Fatalf("CompileAllowedKeys: %v", err)
+		}
+		reg := hub.NewRegistry(cfg.SignAckTimeout(), cfg.SignResponseTimeout())
+		srv := New(cfg, reg)
+		grpcSrv := grpc.NewServer()
+		sshcastv1.RegisterSshcastServiceServer(grpcSrv, srv)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		go func() { _ = grpcSrv.Serve(ln) }()
+		conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		return sshcastv1.NewSshcastServiceClient(conn), func() {
+			_ = conn.Close()
+			grpcSrv.Stop()
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Default AllowLegacyEd25519=true accepts both v2 hybrid and v1 Ed25519 keys.
+	dualClient, stopDual := startServer(true)
+	_, v2Auth := makeSignedGrantAndAuth(t, v2UserPriv, v2RelayPub, v2RelayPriv, "relay-v2", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	if _, err := dualClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v2Auth}); err != nil {
+		t.Fatalf("dual mode should allow v2 user: %v", err)
+	}
+	_, v1Auth := makeSignedGrantAndAuth(t, v1UserPriv, v1RelayPub, v1RelayPriv, "relay-v1", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	if _, err := dualClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v1Auth}); err != nil {
+		t.Fatalf("dual mode should allow v1 user: %v", err)
+	}
+	stopDual()
+
+	// 2. AllowLegacyEd25519=false rejects legacy v1 user and legacy v1 node keys even with AllowAnyUser=true.
+	strictClient, stopStrict := startServer(false)
+	defer stopStrict()
+	if _, err := strictClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v2Auth}); err != nil {
+		t.Fatalf("strict mode should still allow v2 user: %v", err)
+	}
+	if _, err := strictClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v1Auth}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for v1 user in strict mode, got %v", err)
+	}
+	// Mixed grant (v2 user + legacy v1 node) must also be rejected in strict mode.
+	_, mixedAuth := makeSignedGrantAndAuth(t, v2UserPriv, v1RelayPub, v1RelayPriv, "relay-mixed", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	if _, err := strictClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: mixedAuth}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for legacy v1 node key in strict mode, got %v", err)
+	}
+
+	// Config-level check with AllowAnyUser=true and AllowLegacyEd25519=false.
+	strictAnyCfg := config.Default()
+	strictAnyCfg.AllowAnyUser = true
+	strictAnyCfg.AllowLegacyEd25519 = false
+	v1Grant, _ := makeSignedGrantAndAuth(t, v1UserPriv, v1RelayPub, v1RelayPriv, "relay-v1", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	if strictAnyCfg.IsGrantAuthorized(v1Grant, uint64(time.Now().Unix())) {
+		t.Fatalf("expected strict mode to reject legacy grant even when allow_any_user=true")
 	}
 }

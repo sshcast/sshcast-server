@@ -2,9 +2,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,9 +17,10 @@ type Config struct {
 	ListenAddr             string   `toml:"listen_addr" name:"listen_addr" aliases:"listen,listen-addr" default:"127.0.0.1:8080" help:"Listen address override when not socket-activated (e.g. unix:/run/sshcast-server/server.sock or 127.0.0.1:8080)."`
 	TLSCertFile            string   `toml:"tls_cert_file" name:"tls_cert_file" aliases:"tls-cert,tls-cert-file" help:"Optional TLS certificate file (leave empty for h2c behind Nginx/Cloudflare)."`
 	TLSKeyFile             string   `toml:"tls_key_file" name:"tls_key_file" aliases:"tls-key,tls-key-file" help:"Optional TLS private key file."`
-	AllowAnyUser           bool     `toml:"allow_any_user" name:"allow_any_user" aliases:"allow-any-user" default:"false" help:"Allow any valid Ed25519 user root key without allowlist check."`
-	AllowedUserPubkeys     []string `toml:"allowed_user_pubkeys" name:"allowed_user_pubkeys" aliases:"allow-user-pubkey,allowed-user-pubkeys" sep:"none" help:"Allowed user Ed25519 public key (hex or base64, repeatable)."`
-	TrustedOperatorPubkeys []string `toml:"trusted_operator_pubkeys" name:"trusted_operator_pubkeys" aliases:"trusted-operator-pubkey,trusted-operator-pubkeys" sep:"none" help:"Trusted operator Ed25519 public key (sc_op_pub_<hex>, hex, or base64, repeatable)."`
+	AllowAnyUser           bool     `toml:"allow_any_user" name:"allow_any_user" aliases:"allow-any-user" default:"false" help:"Allow any valid Protocol v2 hybrid (or allowed legacy Ed25519) user root key without allowlist check."`
+	AllowLegacyEd25519     bool     `toml:"allow_legacy_ed25519" name:"allow_legacy_ed25519" aliases:"allow-legacy-ed25519" negatable:"no-allow-legacy-ed25519" default:"true" help:"Accept legacy v1 Ed25519 identity/node/operator keys in addition to Protocol v2 hybrid P-384 + ML-DSA-65 keys."`
+	AllowedUserPubkeys     []string `toml:"allowed_user_pubkeys" name:"allowed_user_pubkeys" aliases:"allow-user-pubkey,allowed-user-pubkeys" sep:"none" help:"Allowed user public key (sc_pub2_..., legacy sc_pub_<hex>, hex, or base64, repeatable)."`
+	TrustedOperatorPubkeys []string `toml:"trusted_operator_pubkeys" name:"trusted_operator_pubkeys" aliases:"trusted-operator-pubkey,trusted-operator-pubkeys" sep:"none" help:"Trusted operator public key (sc_op_pub2_..., legacy sc_op_pub_<hex>, hex, or base64, repeatable)."`
 	SignAckTimeoutMs       uint64   `toml:"sign_ack_timeout_ms" name:"sign_ack_timeout_ms" aliases:"sign-ack-timeout-ms" default:"1500" help:"Fast failover acknowledgment timeout in milliseconds."`
 	SignResponseTimeoutMs  uint64   `toml:"sign_response_timeout_ms" name:"sign_response_timeout_ms" aliases:"sign-response-timeout-ms" default:"60000" help:"Human TouchID/FIDO2 approval timeout in milliseconds."`
 	HeartbeatIntervalMs    uint64   `toml:"heartbeat_interval_ms" name:"heartbeat_interval_ms" aliases:"heartbeat-interval-ms" default:"25000" help:"Stream heartbeat interval in milliseconds."`
@@ -44,6 +42,7 @@ func Default() *Config {
 	return &Config{
 		ListenAddr:             "127.0.0.1:8080",
 		AllowAnyUser:           false,
+		AllowLegacyEd25519:     true,
 		SignAckTimeoutMs:       1500,
 		SignResponseTimeoutMs:  60000,
 		HeartbeatIntervalMs:    25000,
@@ -97,23 +96,7 @@ func Load(path string) (*Config, error) {
 }
 
 func ParsePubkeyString(raw string) ([]byte, error) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "sc_op_pub_")
-	s = strings.TrimPrefix(s, "sc_pub_")
-	if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
-		return b, nil
-	}
-	for _, enc := range []*base64.Encoding{
-		base64.RawURLEncoding,
-		base64.URLEncoding,
-		base64.RawStdEncoding,
-		base64.StdEncoding,
-	} {
-		if b, err := enc.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
-			return b, nil
-		}
-	}
-	return nil, fmt.Errorf("invalid 32-byte Ed25519 public key encoding: %q", raw)
+	return auth.ParsePubKeyToken(raw)
 }
 
 func (c *Config) CompileAllowedKeys() error {
@@ -143,6 +126,9 @@ func (c *Config) CompileAllowedKeys() error {
 }
 
 func (c *Config) IsUserPubkeyAllowed(userPubkey []byte) bool {
+	if !c.AllowLegacyEd25519 && auth.IsLegacyEd25519Pubkey(userPubkey) {
+		return false
+	}
 	if c.AllowAnyUser {
 		return true
 	}
@@ -155,6 +141,9 @@ func (c *Config) IsUserPubkeyAllowed(userPubkey []byte) bool {
 }
 
 func (c *Config) IsOperatorPubkeyTrusted(operatorPubkey []byte) bool {
+	if !c.AllowLegacyEd25519 && auth.IsLegacyEd25519Pubkey(operatorPubkey) {
+		return false
+	}
 	for _, trusted := range c.parsedOperatorKeys {
 		if bytes.Equal(trusted, operatorPubkey) {
 			return true
@@ -169,6 +158,9 @@ func (c *Config) IsOperatorPubkeyTrusted(operatorPubkey []byte) bool {
 // 3. grant.UserCert is present, signed by an operator key in trusted_operator_pubkeys, and valid at nowUnixSec.
 func (c *Config) IsGrantAuthorized(grant *sshcastv1.NodeGrant, nowUnixSec uint64) bool {
 	if grant == nil {
+		return false
+	}
+	if !c.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(grant.GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(grant.GetNodePubkey())) {
 		return false
 	}
 	if c.IsUserPubkeyAllowed(grant.GetUserPubkey()) {

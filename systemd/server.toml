@@ -12,15 +12,19 @@ tls_key_file = ""
 # Set to true only for testing or private open networks; otherwise specify trusted_operator_pubkeys or allowed_user_pubkeys
 allow_any_user = false
 
-# List of trusted Operator Ed25519 public keys (sc_op_pub_<hex> from sshcast-operator --keygen).
+# Protocol v2 migration policy: set to false once all workstations/relays have upgraded
+# to reject legacy v1 Ed25519 identity/node/operator keys (Phase 3 sunset).
+# allow_legacy_ed25519 = true
+
+# List of trusted Operator public keys (sc_op_pub2_... or legacy sc_op_pub_... from sshcast-operator --keygen).
 # Any user holding a valid UserCert signed by one of these operator keys is automatically authorized.
 trusted_operator_pubkeys = [
-  # "sc_op_pub_..."
+  # "sc_op_pub2_..."
 ]
 
-# List of explicitly allowed User Root Ed25519 public keys (hex or base64 or sc_pub_... produced by sshcast-client keygen)
+# List of explicitly allowed User Root public keys (sc_pub2_... or legacy sc_pub_... from sshcast-client keygen)
 allowed_user_pubkeys = [
-  # "sc_pub_..."
+  # "sc_pub2_..."
 ]
 
 # Fast workstation receipt timeout before failing over to secondary workstation (default: 1500ms)

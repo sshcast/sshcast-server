@@ -35,6 +35,9 @@ func (s *SshcastServer) verifyCaller(nodeAuth *sshcastv1.NodeAuth, role sshcastv
 		return "", "", nil, status.Errorf(codes.Unauthenticated, "authentication failed: %v", err)
 	}
 	grant := nodeAuth.GetGrant()
+	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(grant.GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(grant.GetNodePubkey())) {
+		return "", "", nil, status.Error(codes.PermissionDenied, "legacy Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys or enable allow_legacy_ed25519")
+	}
 	if !s.cfg.IsGrantAuthorized(grant, nowMs/1000) {
 		return "", "", nil, status.Errorf(codes.PermissionDenied, "user public key is not in server allowlist and has no valid trusted operator certificate")
 	}
@@ -67,6 +70,10 @@ func (s *SshcastServer) Sign(ctx context.Context, req *sshcastv1.SignRequest) (*
 	nowSec := uint64(time.Now().Unix())
 	if err := auth.VerifySignRequest(req, nowSec); err != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "invalid end-to-end sign request signature: %v", err)
+	}
+
+	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(req.GetRelayGrant().GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(req.GetRelayGrant().GetNodePubkey())) {
+		return nil, status.Error(codes.PermissionDenied, "legacy Ed25519 relay grant is disabled; upgrade to Protocol v2 hybrid keys")
 	}
 
 	if !bytes.Equal(req.GetRelayGrant().GetUserPubkey(), callerUserPubkey) {

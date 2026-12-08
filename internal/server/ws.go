@@ -52,7 +52,7 @@ func (s *SshcastServer) WorkstationWebSocketHandler() http.Handler {
 	wsServer := websocket.Server{
 		Handshake: func(cfg *websocket.Config, r *http.Request) error {
 			// Accept browser WebSocket connections regardless of Origin header, since
-			// authentication is enforced cryptographically via Ed25519 NodeAuth handshake.
+			// authentication is enforced cryptographically via NodeAuth handshake.
 			return nil
 		},
 		Handler: func(conn *websocket.Conn) {
