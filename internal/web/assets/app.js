@@ -3725,10 +3725,14 @@
 
   function generateEphemeralSshKey() {
     if (!wasmEngine) return;
+    const keyType = $("gen-key-type-select").value || "ecdsa-sha2-nistp384";
+    const seedLen =
+      keyType === "ssh-ed25519" ? 32 : keyType === "ecdsa-sha2-nistp521" ? 80 : 64;
     const comment = $("gen-key-comment-input").value.trim() || "browser-workstation";
     const res = wasmEngine.call({
       op: "generate_ssh_key",
-      seed_b64: randomBytesB64(32),
+      key_type: keyType,
+      seed_b64: randomBytesB64(seedLen),
       comment,
     });
     if (!res.ok || !res.added_key) {

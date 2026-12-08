@@ -337,8 +337,13 @@
           <summary>Generate or Import SSH Key</summary>
 
           <div class="subpanel mt-0 mb-12">
-            <label for="gen-key-comment-input">Generate <code>ssh-ed25519</code> Key</label>
+            <label for="gen-key-comment-input">Generate SSH Key</label>
             <div class="row mt-0">
+              <select id="gen-key-type-select" class="flex-1 mb-0" aria-label="SSH key type">
+                <option value="ecdsa-sha2-nistp384" selected>ECDSA P-384 (Recommended)</option>
+                <option value="ecdsa-sha2-nistp521">ECDSA P-521</option>
+                <option value="ssh-ed25519">Ed25519 (Legacy)</option>
+              </select>
               <input type="text" id="gen-key-comment-input" value="browser-workstation" autocomplete="off" class="flex-1 mb-0" />
               <button id="btn-generate-ssh-key" type="button" class="btn btn-primary">Generate Key</button>
             </div>
@@ -350,7 +355,7 @@
           </div>
 
           <div class="row mb-8 row-between">
-            <label for="ssh-key-pem-input" class="m-0">Import SSH Private Key (<code>ssh-ed25519</code> or <code>ssh-rsa</code>, OpenSSH or RSA PEM)</label>
+            <label for="ssh-key-pem-input" class="m-0">Import SSH Private Key (<code>ecdsa-sha2-nistp384/521</code>, <code>ssh-rsa</code>, or <code>ssh-ed25519</code>, OpenSSH / EC / RSA / PKCS#8 PEM)</label>
             <input type="file" id="ssh-key-file-input" class="file-input-compact" />
           </div>
           <textarea id="ssh-key-pem-input" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...&#10;-----END OPENSSH PRIVATE KEY-----"></textarea>
