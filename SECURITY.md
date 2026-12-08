@@ -32,15 +32,15 @@ We aim to acknowledge reports promptly and coordinate remediation and disclosure
 
 ### 2. Why the Coordinator Cannot Forge `SignRequest`s
 
-Sshcast enforces **application-layer Ed25519 cryptography** end-to-end between the user's nodes, independent of transport TLS termination:
+Sshcast enforces **application-layer Hybrid ECDSA P-384 + ML-DSA-65 cryptography (Protocol v2)** end-to-end between the user's nodes, independent of transport TLS termination (with Phase 2 dual-accept compatibility for legacy v1 Ed25519 while `allow_legacy_ed25519 = true`; set `allow_legacy_ed25519 = false` or `--no-allow-legacy-ed25519` for strict v2-only mode):
 
 1. **User-Signed Node Delegation (`NodeGrant`):**
-   - Each user holds an offline/local Ed25519 root keypair (`user_privkey`, `user_pubkey`).
-   - Each enrolled relay (`NODE_ROLE_RELAY`) and workstation (`NODE_ROLE_CLIENT`) holds its own Ed25519 node keypair and a `NodeGrant` signed by `user_privkey` (domain-separated with `sshcast-node-grant-v1\x00`), binding `user_id`, `user_pubkey`, `node_id`, `role`, `node_pubkey`, and validity timestamps.
-   - `sshcast-server` only ever receives public keys and signed grants/certificates (`NodeAuth`, domain-separated with `sshcast-rpc-auth-v1\x00`, timestamp-checked within `max_clock_skew_ms`); it never holds `user_privkey` or any node's `node_privkey`.
+   - Each user holds an offline/local Protocol v2 hybrid root keypair (`user_privkey`, `user_pubkey`: `sc_pub2_...`).
+   - Each enrolled relay (`NODE_ROLE_RELAY`) and workstation (`NODE_ROLE_CLIENT`) holds its own hybrid node keypair and a `NodeGrant` signed by `user_privkey` (domain-separated with `sshcast-node-grant-v2\x00`, or `-v1\x00` for legacy Ed25519), binding `user_id`, `user_pubkey`, `node_id`, `role`, `node_pubkey`, and validity timestamps.
+   - `sshcast-server` only ever receives public keys and signed grants/certificates (`NodeAuth`, domain-separated with `sshcast-rpc-auth-v2\x00` / `-v1\x00`, timestamp-checked within `max_clock_skew_ms`); it never holds `user_privkey` or any node's `node_privkey`.
 
 2. **End-to-End Relay Signatures on `SignRequest`:**
-   - Before sending a `SignRequest`, the originating `sshcast-relay` signs the canonical request payload (domain-separated with `sshcast-sign-request-v1\x00`) using its own `node_privkey`.
+   - Before sending a `SignRequest`, the originating `sshcast-relay` signs the canonical request payload (domain-separated with `sshcast-sign-request-v2\x00` / `-v1\x00`) using its own `node_privkey`.
    - The `relay_signature` covers `request_id`, `timestamp_unix_ms`, `key_blob`, challenge `data`, `flags`, full `process_context` (`hostname`, `uid`, `pid`, `comm`, `cmdline`, `cwd`, `ancestors`), `ssh_auth_context`, and `relay_grant.user_signature`.
    - Both `sshcast-server` (via `auth.VerifySignRequest` in `internal/server/grpc.go`) and the receiving `sshcast-client` independently verify:
      1. That `relay_grant` has a valid `user_signature` under the expected `user_pubkey` (and is within its validity window and `NODE_ROLE_RELAY`).
