@@ -108,6 +108,11 @@
     return uint8ArrayToB64(buf);
   }
 
+  function formatShortPubkey(tok) {
+    if (!tok) return "";
+    return tok.length > 44 ? `${tok.slice(0, 22)}...${tok.slice(-10)}` : tok;
+  }
+
   const tabInstanceId = randomBytesB64(12);
   const syncChannel =
     typeof BroadcastChannel !== "undefined"
@@ -1398,7 +1403,10 @@
     }
     const trimmed = (bundleStr || "").trim();
     if (!trimmed) {
-      logEvent("warn", "Please sign in with GitHub or paste a valid sc1_... client enrollment bundle.");
+      logEvent(
+        "warn",
+        "Please sign in with GitHub or paste a valid sc2_... (or legacy sc1_...) client enrollment bundle."
+      );
       return false;
     }
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1438,7 +1446,8 @@
     if (hasBundle || hasRk) {
       summaryBox.classList.remove("hidden");
       $("id-user-id").textContent = status.user_id || "-";
-      $("id-user-pubkey").textContent = status.user_pubkey_token || "-";
+      $("id-user-pubkey").textContent = formatShortPubkey(status.user_pubkey_token) || "-";
+      $("id-user-pubkey").title = status.user_pubkey_token || "";
       $("id-node-id").textContent = status.node_id || "(not enrolled)";
       if (summaryHint) {
         summaryHint.textContent = `${status.node_id || "(not enrolled)"} • ${status.user_id || ""}`;
@@ -1584,10 +1593,12 @@
       activeEnroll.pairingInfo = info;
     }
 
+    const shortPub = formatShortPubkey(info.existing_user_pubkey);
     const acctLabel = info.github_login
-      ? `@${info.github_login} (${info.existing_user_pubkey})`
-      : info.existing_user_pubkey;
+      ? `@${info.github_login} (${shortPub})`
+      : shortPub;
     $("pairing-account-info").textContent = `Account: ${acctLabel}`;
+    $("pairing-account-info").title = info.existing_user_pubkey || "";
     $("pairing-sas-code").textContent = sasCode || "---";
 
     const hasVault = Boolean(info.has_recovery_vault && info.recovery_vault);
@@ -1658,9 +1669,9 @@
         servers,
         operator_url: operatorUrl,
         node_name: nodeName,
-        candidate_user_seed_b64: randomBytesB64(32),
-        node_seed_b64: randomBytesB64(32),
-        eph_secret_b64: randomBytesB64(32),
+        candidate_user_seed_b64: randomBytesB64(48),
+        node_seed_b64: randomBytesB64(48),
+        eph_secret_b64: randomBytesB64(64),
       });
       if (!beginRes.ok || !beginRes.start_body) {
         throw new Error(beginRes.error || "Failed to initialize enrollment keys in WASM");
@@ -2231,7 +2242,7 @@
           operator_url: opUrl,
           now_unix_sec: Math.floor(Date.now() / 1000),
           now_unix_ms: Date.now(),
-          approver_eph_secret_b64: randomBytesB64(32),
+          approver_eph_secret_b64: randomBytesB64(64),
           handoff_nonce_b64: randomBytesB64(12),
           auth_nonce_b64: randomBytesB64(16),
         });
@@ -2471,7 +2482,7 @@
       expires_days: expiresDays,
       include_root_key: includeRootKey,
       now_unix_sec: Math.floor(Date.now() / 1000),
-      node_seed_b64: randomBytesB64(32),
+      node_seed_b64: randomBytesB64(48),
     });
     if (!res.ok) {
       $("mint-status").textContent = res.error || "Failed to generate bundle";
@@ -2497,7 +2508,7 @@
     if (!wasmEngine) return;
     const tok = $("root-key-import-input").value.trim();
     if (!tok) {
-      $("root-key-status").textContent = "Paste a scu1_... user root key token first.";
+      $("root-key-status").textContent = "Paste a scu2_... (or legacy scu1_...) user root key token first.";
       $("root-key-status").className = "status-text text-err";
       return;
     }
@@ -2518,7 +2529,7 @@
         : "in WASM memory only";
     $("root-key-status").textContent = `Loaded root key for ${res.user_id} (${persistedNote}).`;
     $("root-key-status").className = "status-text text-ok";
-    logEvent("ok", `Imported scu1_ root key for ${res.user_id}`);
+    logEvent("ok", `Imported root key for ${res.user_id}`);
     schedulePersistState(true);
     updateIdentityUI();
   }

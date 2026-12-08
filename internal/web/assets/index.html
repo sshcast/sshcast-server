@@ -95,7 +95,7 @@
 
       <div id="sign-idle-box" class="sign-idle-bar muted">
         <span class="ready-dot" aria-hidden="true"></span>
-        <span>Ready — listening for incoming SSH signing requests (Ed25519 &amp; RFC 4252 verified in WASM).</span>
+        <span>Ready — listening for incoming SSH signing requests (ECDSA P-384 + ML-DSA-65 &amp; RFC 4252 verified in WASM).</span>
       </div>
 
       <div id="sign-approval-card" class="approval-banner hidden">
@@ -276,10 +276,10 @@
         </div>
 
         <details id="manual-bundle-details" class="disclosure">
-          <summary>Manual Enrollment Bundle (<code>sc1_...</code>) &amp; Root Key (<code>scu1_...</code>)</summary>
+          <summary>Manual Enrollment Bundle (<code>sc2_...</code>) &amp; Root Key (<code>scu2_...</code>)</summary>
 
-          <label for="bundle-input">Client Enrollment Bundle (<code>sc1_...</code>)</label>
-          <textarea id="bundle-input" placeholder="Paste your sc1_... client enrollment bundle here"></textarea>
+          <label for="bundle-input">Client Enrollment Bundle (<code>sc2_...</code> or legacy <code>sc1_...</code>)</label>
+          <textarea id="bundle-input" placeholder="Paste your sc2_... (or legacy sc1_...) client enrollment bundle here"></textarea>
 
           <label for="ws-url-input">Coordinator WebSocket Endpoint (<code>wss://.../ws/workstation</code>)</label>
           <input type="text" id="ws-url-input" placeholder="wss://c1.sshcast.net/ws/workstation" />
@@ -297,11 +297,11 @@
 
           <hr class="divider" />
 
-          <label for="root-key-import-input">Import User Root Key Token (<code>scu1_...</code>)</label>
+          <label for="root-key-import-input">Import User Root Key Token (<code>scu2_...</code> or legacy <code>scu1_...</code>)</label>
           <div class="row mt-0">
-            <input type="password" id="root-key-import-input" autocomplete="off" placeholder="scu1_..." class="flex-1 mb-0" />
+            <input type="password" id="root-key-import-input" autocomplete="off" placeholder="scu2_... or scu1_..." class="flex-1 mb-0" />
             <button id="btn-import-root-key" type="button" class="btn">Import Root Key</button>
-            <button id="btn-export-root-key" type="button" class="btn" disabled>Export <code>scu1_</code></button>
+            <button id="btn-export-root-key" type="button" class="btn" disabled>Export Root Key</button>
           </div>
           <div id="root-key-status" class="status-text"></div>
         </details>
@@ -379,7 +379,7 @@
       </summary>
       <div class="section-body">
         <p id="root-key-required-hint" class="muted mt-0">
-          Sign in with GitHub or import a <code>scu1_...</code> / <code>.rk_</code> root key to manage your encrypted recovery vault or mint enrollment bundles for relays and other devices.
+          Sign in with GitHub or import a <code>scu2_...</code> (or legacy <code>scu1_...</code>) / <code>.rk_</code> root key to manage your encrypted recovery vault or mint enrollment bundles for relays and other devices.
         </p>
 
         <div id="recovery-vault-section">
@@ -445,7 +445,7 @@
             <pre tabindex="0" role="region" aria-label="Node initialization command"><code id="mint-command-out"></code></pre>
             <div class="row mt-0">
               <button id="btn-copy-mint-cmd" type="button" class="btn btn-sm btn-primary">Copy Command</button>
-              <button id="btn-copy-mint-token" type="button" class="btn btn-sm">Copy <code>sc1_</code> Token Only</button>
+              <button id="btn-copy-mint-token" type="button" class="btn btn-sm">Copy <code>sc2_</code> Token Only</button>
             </div>
           </div>
         </div>
@@ -504,7 +504,7 @@
   <dialog id="dialog-reset-root-key" aria-labelledby="dialog-reset-title">
     <h2 id="dialog-reset-title">Replace Lost Sshcast Root Key?</h2>
     <p class="muted">
-      Resetting your account replaces your registered root Ed25519 key on the Operator with the new key generated in this browser session.
+      Resetting your account replaces your registered root identity key (ECDSA P-384 + ML-DSA-65) on the Operator with the new key generated in this browser session.
       Existing workstations and remote relays tied to your old root key will stop renewing and any existing recovery vault will be removed.
     </p>
     <form id="reset-root-key-form">
@@ -518,9 +518,9 @@
     </form>
   </dialog>
 
-  <!-- Modal: Export User Root Key (scu1_) -->
+  <!-- Modal: Export User Root Key (scu2_ / scu1_) -->
   <dialog id="dialog-export-root-key" aria-labelledby="dialog-export-title">
-    <h2 id="dialog-export-title">Export User Root Key (<code>scu1_</code>)</h2>
+    <h2 id="dialog-export-title">Export User Root Key</h2>
     <p class="muted">
       Anyone with this token controls your Sshcast account identity and can authorize new workstations and relays.
       Never paste it into untrusted websites or shared logs.
