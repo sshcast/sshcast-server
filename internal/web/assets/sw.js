@@ -1,7 +1,7 @@
 // Sshcast Browser Workstation Service Worker (Network-first UI shell + focus notifications)
 "use strict";
 
-const SHELL_CACHE = "sshcast-shell-v2";
+const SHELL_CACHE = "sshcast-shell-v3";
 const SHELL_REL_PATHS = [
   "./",
   "./index.html",

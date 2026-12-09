@@ -60,6 +60,26 @@
   </div>
 
   <main>
+    <!-- App / WASM Update Available Banner -->
+    <section
+      id="app-update-banner"
+      class="card update-banner hidden"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+    >
+      <div class="update-banner-body">
+        <div class="update-banner-copy">
+          <span class="badge badge-warn">Update Available</span>
+          <span id="app-update-message">A newer Sshcast Browser Workstation &amp; WASM runtime is available. Reload to apply the update.</span>
+        </div>
+        <div class="update-banner-actions">
+          <button id="btn-reload-app-update" type="button" class="btn btn-sm btn-primary">Reload Now</button>
+          <button id="btn-dismiss-app-update" type="button" class="btn btn-sm">Later</button>
+        </div>
+      </div>
+    </section>
+
     <!-- Incoming Device Pairing Approval Banner (Approver Side) -->
     <section id="pairing-approver-card" class="card approval-banner pairing-approver-banner hidden" aria-live="polite">
       <div class="card-header pairing-header">

@@ -100,6 +100,15 @@
   let lastMintedBundle = "";
   let lastMintedCommand = "";
 
+  const UPDATE_CHECK_MIN_INTERVAL_MS = 60_000;
+  let loadedWebVersion = "";
+  let latestDetectedWebVersion = "";
+  let dismissedWebVersion = "";
+  let lastUpdateCheckMs = 0;
+  let updateCheckInFlight = false;
+  let hasEverOpenedWs = false;
+  let hadInitialSwController = false;
+
   const $ = (id) => document.getElementById(id);
 
   function randomBytesB64(len) {
@@ -355,11 +364,100 @@
     }
   }
 
+  function showAppUpdateBanner(versionKey, reason) {
+    const effectiveKey = versionKey || "sw-update";
+    if (reason !== "sign_request_invalid" && dismissedWebVersion === effectiveKey) {
+      return;
+    }
+    const isNewNotice = latestDetectedWebVersion !== effectiveKey;
+    latestDetectedWebVersion = effectiveKey;
+    let msg =
+      reason === "sign_request_invalid"
+        ? "A signing request failed verification and a newer Sshcast Browser Workstation & WASM runtime is available. Reload to update."
+        : "A newer Sshcast Browser Workstation & WASM runtime is available. Reload to apply the update.";
+    if (!vaultStore.isAvailable() || vaultStore.getMode() === "memory") {
+      msg += " Note: Memory-only mode clears ephemeral keys on reload.";
+    }
+    const msgEl = $("app-update-message");
+    const bannerEl = $("app-update-banner");
+    if (msgEl) msgEl.textContent = msg;
+    if (bannerEl) bannerEl.classList.remove("hidden");
+    if (isNewNotice) {
+      if (typeof document.ariaNotify === "function") {
+        document.ariaNotify(`${msg} Actions available.`);
+      }
+      logEvent(
+        "warn",
+        `Browser Workstation update available (${effectiveKey}). Reload to load the latest WASM runtime.`
+      );
+    }
+  }
+
+  function dismissAppUpdateBanner() {
+    dismissedWebVersion = latestDetectedWebVersion || "sw-update";
+    const bannerEl = $("app-update-banner");
+    if (bannerEl) bannerEl.classList.add("hidden");
+  }
+
+  async function reloadForAppUpdate() {
+    const btn = $("btn-reload-app-update");
+    if (btn) btn.disabled = true;
+    try {
+      await persistSnapshotNow();
+    } finally {
+      window.location.reload();
+    }
+  }
+
+  async function checkForWebAppUpdate(opts = {}) {
+    const force = Boolean(opts.force);
+    const reason = opts.reason || "";
+    if (updateCheckInFlight) return;
+    if (!force && Date.now() - lastUpdateCheckMs < UPDATE_CHECK_MIN_INTERVAL_MS) return;
+    updateCheckInFlight = true;
+    lastUpdateCheckMs = Date.now();
+    try {
+      if (swRegistration && typeof swRegistration.update === "function") {
+        swRegistration.update().catch(() => {});
+      }
+      const resp = await fetch("./sshcast_wasm.wasm", { method: "HEAD", cache: "no-cache" });
+      if (!resp.ok) return;
+      const remoteVer = (resp.headers.get("X-Sshcast-Web-Version") || "").trim();
+      if (!remoteVer) return;
+      if (!loadedWebVersion) {
+        loadedWebVersion = remoteVer;
+      } else if (remoteVer !== loadedWebVersion) {
+        showAppUpdateBanner(remoteVer, reason);
+      }
+    } catch (_) {
+    } finally {
+      updateCheckInFlight = false;
+    }
+  }
+
   async function registerServiceWorker() {
     if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
     try {
+      hadInitialSwController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (hadInitialSwController) {
+          showAppUpdateBanner(`sw-${Date.now()}`, "sw_controllerchange");
+        }
+      });
       swRegistration = await navigator.serviceWorker.register(trustedWorkerUrl("./sw.js"), {
         scope: "./",
+      });
+      if (swRegistration.waiting && navigator.serviceWorker.controller) {
+        showAppUpdateBanner("sw-waiting", "sw_waiting");
+      }
+      swRegistration.addEventListener("updatefound", () => {
+        const nw = swRegistration.installing;
+        if (!nw) return;
+        nw.addEventListener("statechange", () => {
+          if (nw.state === "installed" && navigator.serviceWorker.controller) {
+            showAppUpdateBanner("sw-installed", "sw_installed");
+          }
+        });
       });
       navigator.serviceWorker.addEventListener("message", (ev) => {
         const msg = ev && ev.data ? ev.data : {};
@@ -601,6 +699,8 @@
     if (!resp.ok) {
       throw new Error(`Failed to fetch sshcast_wasm.wasm: HTTP ${resp.status}`);
     }
+    const hdrVer = (resp.headers.get("X-Sshcast-Web-Version") || "").trim();
+    if (hdrVer) loadedWebVersion = hdrVer;
     const buf = await resp.arrayBuffer();
     const magic = new Uint8Array(buf, 0, 4);
     if (
@@ -2732,6 +2832,10 @@
     }
 
     ws.onopen = () => {
+      if (hasEverOpenedWs) {
+        checkForWebAppUpdate({ force: true, reason: "ws_reconnect" });
+      }
+      hasEverOpenedWs = true;
       wsConnected = true;
       wsAuthenticated = false;
       reconnectAttempt = 0;
@@ -2896,6 +3000,7 @@
           "error",
           `REJECTED invalid SignRequest ${decoded.request_id}: ${decoded.error}`
         );
+        checkForWebAppUpdate({ force: true, reason: "sign_request_invalid" });
         break;
       }
       case "sign_request": {
@@ -3865,6 +3970,7 @@
   function probeConnectionOnWake() {
     syncNotificationUI();
     maybeRenewUserCert(false);
+    checkForWebAppUpdate({ force: false, reason: "wake" });
     if (!wantConnected || pausedByOtherTab || manualDisconnect || !currentBundleInfo) {
       return;
     }
@@ -4246,6 +4352,13 @@
       requestZellijHosts(true);
     });
 
+    $("btn-reload-app-update").addEventListener("click", () => {
+      reloadForAppUpdate();
+    });
+    $("btn-dismiss-app-update").addEventListener("click", () => {
+      dismissAppUpdateBanner();
+    });
+
     if (syncChannel) {
       syncChannel.addEventListener("message", (ev) => {
         const msg = ev.data || {};
@@ -4296,6 +4409,7 @@
 
     certRenewInterval = setInterval(() => {
       maybeRenewUserCert(false);
+      checkForWebAppUpdate({ force: false, reason: "periodic" });
     }, CERT_RENEW_POLL_MS);
 
     document.addEventListener("visibilitychange", () => {

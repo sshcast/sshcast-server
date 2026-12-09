@@ -155,6 +155,43 @@ func TestHandleCoordinatorsWithDefaultsAndAssetHeaders(t *testing.T) {
 	}
 }
 
+func TestWebVersionHeaderAndHeadWasm(t *testing.T) {
+	ver := WebVersion()
+	if !regexp.MustCompile(`^[0-9a-f]{16}$`).MatchString(ver) {
+		t.Fatalf("expected 16-char lowercase hex WebVersion(), got %q", ver)
+	}
+
+	coordReq := httptest.NewRequest(http.MethodGet, "/web/coordinators", nil)
+	coordRec := httptest.NewRecorder()
+	HandleCoordinatorsWithDefaults("https://c1.example.com", "https://op.example.com")(coordRec, coordReq)
+	if got := coordRec.Header().Get("X-Sshcast-Web-Version"); got != ver {
+		t.Fatalf("coordinators X-Sshcast-Web-Version = %q, want %q", got, ver)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(coordRec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal coordinators payload: %v", err)
+	}
+	if payload["web_version"] != ver {
+		t.Fatalf("coordinators JSON web_version = %v, want %q", payload["web_version"], ver)
+	}
+
+	handler := HandleAssets("")
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/web/sshcast_wasm.wasm", nil)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s /web/sshcast_wasm.wasm status = %d, want 200", method, rec.Code)
+		}
+		if got := rec.Header().Get("X-Sshcast-Web-Version"); got != ver {
+			t.Fatalf("%s /web/sshcast_wasm.wasm X-Sshcast-Web-Version = %q, want %q", method, got, ver)
+		}
+		if method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD /web/sshcast_wasm.wasm returned %d body bytes, want 0", rec.Body.Len())
+		}
+	}
+}
+
 func TestHandleAssetsGzipParityAndStrictCSPCompliance(t *testing.T) {
 	handler := HandleAssets("")
 	assets := []struct {

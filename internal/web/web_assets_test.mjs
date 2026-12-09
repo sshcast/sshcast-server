@@ -62,6 +62,16 @@ test("index.html obeys accordion/popover accessibility invariants", () => {
   }
 });
 
+test("index.html includes accessible non-intrusive app update banner", () => {
+  const html = readAsset("index.html");
+  assert.match(
+    html,
+    /<section\b[^>]*\bid="app-update-banner"[^>]*\brole="status"[^>]*\baria-live="polite"/s
+  );
+  assert.match(html, /\bid="btn-reload-app-update"/);
+  assert.match(html, /\bid="btn-dismiss-app-update"/);
+});
+
 test("manifest.webmanifest has valid relative URLs and existing icon files", () => {
   const manifest = JSON.parse(readAsset("manifest.webmanifest"));
   assert.equal(manifest.id, "./");
@@ -232,6 +242,7 @@ test("sw.js uses network-first for shell, falls back offline, excludes APIs/WS, 
     { method: "GET", url: "https://app.sshcast.net/ws/workstation", mode: "same-origin" },
     { method: "GET", url: "https://app.sshcast.net/healthz", mode: "cors" },
     { method: "GET", url: "https://op.sshcast.net/api/v1/pairing/poll", mode: "cors" },
+    { method: "HEAD", url: "https://app.sshcast.net/sshcast_wasm.wasm", mode: "same-origin" },
     { method: "POST", url: "https://app.sshcast.net/", mode: "cors" },
   ]) {
     assert.equal(dispatchFetch(req), null, `SW must not intercept ${req.method} ${req.url}`);
