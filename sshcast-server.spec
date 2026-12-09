@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-server
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        Stateless Active-Active Coordinator Server for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
@@ -64,6 +64,9 @@ install -D -m 0644 systemd/server.toml %{buildroot}%{_sysconfdir}/sshcast/server
 %attr(0644,root,root) %config(noreplace) %{_sysconfdir}/sshcast/server.toml
 
 %changelog
+* Wed Dec 09 2026 Paul Komkoff <i@stingr.net> - 0.2.2-1
+- Add non-intrusive Browser Workstation / WASM update banner powered by X-Sshcast-Web-Version and Service Worker lifecycle detection
+
 * Tue Dec 08 2026 Paul Komkoff <i@stingr.net> - 0.2.1-1
 - Lower minimum Go version to 1.26.0 (via cloudflare/circl ML-DSA-65 in sshcast-proto v0.2.1) for Fedora Copr compatibility
 
