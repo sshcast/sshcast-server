@@ -8,24 +8,41 @@ import (
 	"time"
 
 	sshcastv1 "stingr.net/go/sshcast-proto/gen/go/sshcast/v1"
+	"stingr.net/go/sshcast-proto/pkg/auth"
 )
+
+func testSymmetricEnvelope(tag byte) *sshcastv1.EncryptedEnvelope {
+	return &sshcastv1.EncryptedEnvelope{
+		Version:    auth.E2EEVersionV3,
+		Nonce:      bytes.Repeat([]byte{tag}, auth.AEADNonceSize),
+		Ciphertext: bytes.Repeat([]byte{tag ^ 0x55}, auth.AEADTagSize+16),
+	}
+}
+
+func testKemEnvelope(tag byte) *sshcastv1.EncryptedEnvelope {
+	encap := make([]byte, auth.HybridKemEncapSize)
+	encap[0] = auth.KemAlgHybridV3
+	encap[1] = 0x04
+	return &sshcastv1.EncryptedEnvelope{
+		Version:          auth.E2EEVersionV3,
+		KemEncapsulation: encap,
+		Nonce:            bytes.Repeat([]byte{tag}, auth.AEADNonceSize),
+		Ciphertext:       bytes.Repeat([]byte{tag ^ 0x33}, auth.AEADTagSize+16),
+	}
+}
+
+func testKeyTag(b byte) []byte {
+	return bytes.Repeat([]byte{b}, auth.KeyTagSize)
+}
 
 func TestMultiWorkstationKeyUnionAndRouting(t *testing.T) {
 	reg := NewRegistry(200*time.Millisecond, 2*time.Second)
 	userID := "sc_u_testuser"
 
-	keyA := &sshcastv1.PublicKey{
-		KeyBlob:           []byte("ssh-ed25519-key-A"),
-		Comment:           "key-a@ws1",
-		KeyType:           "ssh-ed25519",
-		FingerprintSha256: "SHA256:aaaa",
-	}
-	keyB := &sshcastv1.PublicKey{
-		KeyBlob:           []byte("ssh-ed25519-key-B"),
-		Comment:           "key-b@ws2",
-		KeyType:           "ssh-ed25519",
-		FingerprintSha256: "SHA256:bbbb",
-	}
+	tagA := testKeyTag(0xaa)
+	tagB := testKeyTag(0xbb)
+	envA := testSymmetricEnvelope(0x11)
+	envB := testSymmetricEnvelope(0x22)
 
 	ws1, err := reg.RegisterWorkstation(userID, "ws1")
 	if err != nil {
@@ -36,31 +53,39 @@ func TestMultiWorkstationKeyUnionAndRouting(t *testing.T) {
 		t.Fatalf("RegisterWorkstation ws2: %v", err)
 	}
 
-	// ws1 pushes Key A (input timestamp = 1000)
-	reg.UpdateWorkstationStatus(ws1, &sshcastv1.WorkstationStatus{
-		LastInputEpochMs: 1000,
-		Keys:             []*sshcastv1.PublicKey{keyA},
-	})
+	// ws1 pushes Key Tag A (input timestamp = 1000)
+	if err := reg.UpdateWorkstationStatus(ws1, &sshcastv1.WorkstationStatus{
+		LastInputEpochMs:   1000,
+		KeyTags:            [][]byte{tagA},
+		EncryptedKeys:      envA,
+		KeysUpdatedAtUnixMs: 1100,
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws1: %v", err)
+	}
 
-	// ws2 pushes Key B more recently (input timestamp = 2000)
-	reg.UpdateWorkstationStatus(ws2, &sshcastv1.WorkstationStatus{
-		LastInputEpochMs: 2000,
-		Keys:             []*sshcastv1.PublicKey{keyB},
-	})
+	// ws2 pushes Key Tag B more recently (input timestamp = 2000)
+	if err := reg.UpdateWorkstationStatus(ws2, &sshcastv1.WorkstationStatus{
+		LastInputEpochMs:   2000,
+		KeyTags:            [][]byte{tagB},
+		EncryptedKeys:      envB,
+		KeysUpdatedAtUnixMs: 2200,
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws2: %v", err)
+	}
 
-	// 1. GetIdentities must return the union [keyB, keyA] (active ws2 first, ws1 second), NOT overwrite keyA!
-	identities := reg.GetIdentities(userID)
+	// 1. GetEncryptedIdentities must return [ws2, ws1] ordered by workstation activity.
+	identities := reg.GetEncryptedIdentities(userID)
 	if len(identities) != 2 {
-		t.Fatalf("expected 2 merged identities across workstations, got %d", len(identities))
+		t.Fatalf("expected 2 encrypted key sets across workstations, got %d", len(identities))
 	}
-	if !bytes.Equal(identities[0].GetKeyBlob(), keyB.GetKeyBlob()) {
-		t.Fatalf("expected most active workstation's keyB first, got %q", identities[0].GetComment())
+	if identities[0].GetNodeId() != "ws2" || !bytes.Equal(identities[0].GetEncryptedKeys().GetCiphertext(), envB.GetCiphertext()) {
+		t.Fatalf("expected most active workstation ws2 first, got %+v", identities[0])
 	}
-	if !bytes.Equal(identities[1].GetKeyBlob(), keyA.GetKeyBlob()) {
-		t.Fatalf("expected second workstation's keyA second, got %q", identities[1].GetComment())
+	if identities[1].GetNodeId() != "ws1" || !bytes.Equal(identities[1].GetEncryptedKeys().GetCiphertext(), envA.GetCiphertext()) {
+		t.Fatalf("expected second workstation ws1 second, got %+v", identities[1])
 	}
 
-	// 2. RouteSignRequest for keyA must route directly to ws1 (which holds keyA), skipping ws2 even though ws2 is more active!
+	// 2. RouteSignRequest for tagA must route directly to ws1 (which holds tagA), skipping ws2 even though ws2 is more active.
 	go func() {
 		select {
 		case msg := <-ws1.SendCh:
@@ -70,38 +95,84 @@ func TestMultiWorkstationKeyUnionAndRouting(t *testing.T) {
 			}
 			reg.HandleSignAck(userID, "ws1", &sshcastv1.SignAck{RequestId: sr.GetRequestId()})
 			reg.HandleSignResponse(userID, "ws1", &sshcastv1.SignResponse{
-				RequestId:       sr.GetRequestId(),
-				Approved:        true,
-				SignatureBlob:   []byte("sig-from-ws1"),
-				HandledByNodeId: "ws1",
+				RequestId:        sr.GetRequestId(),
+				EncryptedPayload: testKemEnvelope(0x41),
+				HandledByNodeId:  "ws1",
 			})
 		case <-time.After(time.Second):
 		}
 	}()
 
 	resp, err := reg.RouteSignRequest(context.Background(), userID, &sshcastv1.SignRequest{
-		RequestId: "req-for-key-a",
-		KeyBlob:   keyA.GetKeyBlob(),
+		RequestId:        "req-for-key-a",
+		KeyTag:           tagA,
+		EncryptedPayload: testKemEnvelope(0x51),
 	})
 	if err != nil {
-		t.Fatalf("RouteSignRequest for keyA failed: %v", err)
+		t.Fatalf("RouteSignRequest for tagA failed: %v", err)
 	}
-	if !resp.GetApproved() || resp.GetHandledByNodeId() != "ws1" {
-		t.Fatalf("expected keyA SignRequest to be handled by ws1, got %+v", resp)
+	if resp.GetHandledByNodeId() != "ws1" || resp.GetEncryptedPayload() == nil {
+		t.Fatalf("expected tagA SignRequest to be handled by ws1 with encrypted payload, got %+v", resp)
 	}
 
-	// Ensure ws2 was never prompted for keyA
+	// Ensure ws2 was never prompted for tagA.
 	select {
 	case msg := <-ws2.SendCh:
-		t.Fatalf("ws2 should not have received SignRequest for keyA, but got: %+v", msg)
+		t.Fatalf("ws2 should not have received SignRequest for tagA, but got: %+v", msg)
 	default:
 	}
 
-	// 3. When ws1 disconnects while ws2 stays connected, GetIdentities reflects only ws2's keys
+	// 3. When ws1 disconnects while ws2 stays connected, GetEncryptedIdentities reflects only ws2's set.
 	reg.UnregisterWorkstation(ws1)
-	remaining := reg.GetIdentities(userID)
-	if len(remaining) != 1 || !bytes.Equal(remaining[0].GetKeyBlob(), keyB.GetKeyBlob()) {
-		t.Fatalf("expected only keyB after ws1 disconnected, got %+v", remaining)
+	remaining := reg.GetEncryptedIdentities(userID)
+	if len(remaining) != 1 || remaining[0].GetNodeId() != "ws2" {
+		t.Fatalf("expected only ws2 after ws1 disconnected, got %+v", remaining)
+	}
+}
+
+func TestWorkstationStatusValidationRejectsPlaintextAndMalformedEnvelopes(t *testing.T) {
+	reg := NewRegistry(200*time.Millisecond, 2*time.Second)
+	ws, err := reg.RegisterWorkstation("sc_u_val", "ws1")
+	if err != nil {
+		t.Fatalf("RegisterWorkstation: %v", err)
+	}
+
+	// Plaintext SSH keys must be rejected.
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		Keys: []*sshcastv1.PublicKey{{KeyBlob: []byte("ssh-ed25519-plain")}},
+	}); !errors.Is(err, auth.ErrPlaintextProhibited) {
+		t.Fatalf("expected ErrPlaintextProhibited for plaintext keys, got %v", err)
+	}
+
+	// Wrong-length key_tag must be rejected.
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		KeyTags:       [][]byte{{1, 2, 3}},
+		EncryptedKeys: testSymmetricEnvelope(0x01),
+	}); !errors.Is(err, auth.ErrInvalidKeyTag) {
+		t.Fatalf("expected ErrInvalidKeyTag, got %v", err)
+	}
+
+	// Non-empty key_tags with missing encrypted_keys must be rejected.
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		KeyTags: [][]byte{testKeyTag(0x10)},
+	}); !errors.Is(err, auth.ErrInvalidEncryptedEnv) {
+		t.Fatalf("expected ErrInvalidEncryptedEnv for missing encrypted_keys, got %v", err)
+	}
+
+	// KEM encapsulation on symmetric WorkstationStatus.encrypted_keys must be rejected.
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		KeyTags:       [][]byte{testKeyTag(0x10)},
+		EncryptedKeys: testKemEnvelope(0x10),
+	}); !errors.Is(err, auth.ErrInvalidEncryptedEnv) {
+		t.Fatalf("expected ErrInvalidEncryptedEnv for KEM envelope in WorkstationStatus, got %v", err)
+	}
+
+	// Presence-only status without keys or envelope succeeds.
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		LastInputEpochMs: 1234,
+		Os:               "linux",
+	}); err != nil {
+		t.Fatalf("expected presence-only status to succeed, got %v", err)
 	}
 }
 
@@ -109,12 +180,7 @@ func TestCascadeAndCancelSignRequestToIgnoredWorkstation(t *testing.T) {
 	// signAckTimeout = 100ms, signResponseTimeout = 300ms (cascadeInterval = 75ms)
 	reg := NewRegistry(100*time.Millisecond, 300*time.Millisecond)
 	userID := "sc_u_cascadeuser"
-	sharedKey := &sshcastv1.PublicKey{
-		KeyBlob:           []byte("ssh-ed25519-shared-key"),
-		Comment:           "shared@user",
-		KeyType:           "ssh-ed25519",
-		FingerprintSha256: "SHA256:shared",
-	}
+	sharedTag := testKeyTag(0xcc)
 
 	ws1, err := reg.RegisterWorkstation(userID, "ws1-unattended")
 	if err != nil {
@@ -125,14 +191,20 @@ func TestCascadeAndCancelSignRequestToIgnoredWorkstation(t *testing.T) {
 		t.Fatalf("RegisterWorkstation ws2-attended: %v", err)
 	}
 
-	reg.UpdateWorkstationStatus(ws1, &sshcastv1.WorkstationStatus{
+	if err := reg.UpdateWorkstationStatus(ws1, &sshcastv1.WorkstationStatus{
 		LastInputEpochMs: 2000,
-		Keys:             []*sshcastv1.PublicKey{sharedKey},
-	})
-	reg.UpdateWorkstationStatus(ws2, &sshcastv1.WorkstationStatus{
+		KeyTags:          [][]byte{sharedTag},
+		EncryptedKeys:    testSymmetricEnvelope(0x01),
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws1: %v", err)
+	}
+	if err := reg.UpdateWorkstationStatus(ws2, &sshcastv1.WorkstationStatus{
 		LastInputEpochMs: 1000,
-		Keys:             []*sshcastv1.PublicKey{sharedKey},
-	})
+		KeyTags:          [][]byte{sharedTag},
+		EncryptedKeys:    testSymmetricEnvelope(0x02),
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws2: %v", err)
+	}
 
 	ws1GotCancel := make(chan string, 1)
 	go func() {
@@ -149,26 +221,26 @@ func TestCascadeAndCancelSignRequestToIgnoredWorkstation(t *testing.T) {
 	}()
 
 	go func() {
-		// ws2 receives the cascaded SignRequest and approves it
+		// ws2 receives the cascaded SignRequest and responds
 		msg := <-ws2.SendCh
 		if sr := msg.GetSignRequest(); sr != nil {
 			reg.HandleSignResponse(userID, "ws2-attended", &sshcastv1.SignResponse{
-				RequestId:       sr.GetRequestId(),
-				Approved:        true,
-				SignatureBlob:   []byte("sig-from-ws2"),
-				HandledByNodeId: "ws2-attended",
+				RequestId:        sr.GetRequestId(),
+				EncryptedPayload: testKemEnvelope(0x77),
+				HandledByNodeId:  "ws2-attended",
 			})
 		}
 	}()
 
 	resp, err := reg.RouteSignRequest(context.Background(), userID, &sshcastv1.SignRequest{
-		RequestId: "req-cascade-1",
-		KeyBlob:   sharedKey.GetKeyBlob(),
+		RequestId:        "req-cascade-1",
+		KeyTag:           sharedTag,
+		EncryptedPayload: testKemEnvelope(0x66),
 	})
 	if err != nil {
 		t.Fatalf("RouteSignRequest failed: %v", err)
 	}
-	if !resp.GetApproved() || resp.GetHandledByNodeId() != "ws2-attended" {
+	if resp.GetHandledByNodeId() != "ws2-attended" || resp.GetEncryptedPayload() == nil {
 		t.Fatalf("expected cascaded SignResponse from ws2-attended, got %+v", resp)
 	}
 
@@ -179,6 +251,182 @@ func TestCascadeAndCancelSignRequestToIgnoredWorkstation(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for CancelSignRequest on ignored workstation ws1")
+	}
+}
+
+func TestCachedKeysTTLEvictionAndSweeper(t *testing.T) {
+	reg := NewRegistry(200*time.Millisecond, 2*time.Second)
+	if reg.cachedKeysTTL != 24*time.Hour {
+		t.Fatalf("expected default cachedKeysTTL of 24h, got %v", reg.cachedKeysTTL)
+	}
+	reg.SetCachedKeysTTL(100 * time.Millisecond)
+
+	userID := "sc_u_ttluser"
+	ws, err := reg.RegisterWorkstation(userID, "ws-ttl")
+	if err != nil {
+		t.Fatalf("RegisterWorkstation: %v", err)
+	}
+	if err := reg.UpdateWorkstationStatus(ws, &sshcastv1.WorkstationStatus{
+		KeyTags:       [][]byte{testKeyTag(0xde)},
+		EncryptedKeys: testSymmetricEnvelope(0xde),
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus: %v", err)
+	}
+
+	// Disconnect last workstation -> cached set remains until TTL elapses.
+	reg.UnregisterWorkstation(ws)
+	if got := reg.GetEncryptedIdentities(userID); len(got) != 1 {
+		t.Fatalf("expected 1 cached encrypted key set before expiry, got %d", len(got))
+	}
+
+	// Sweeping before expiry must keep cached set.
+	reg.PurgeExpiredCachedKeys(time.Now().Add(50 * time.Millisecond))
+	if got := reg.GetEncryptedIdentities(userID); len(got) != 1 {
+		t.Fatalf("expected cached set to survive early sweep, got %d", len(got))
+	}
+
+	// Sweeping past expiry clears cached set and removes empty user hub.
+	reg.PurgeExpiredCachedKeys(time.Now().Add(200 * time.Millisecond))
+	if got := reg.GetEncryptedIdentities(userID); len(got) != 0 {
+		t.Fatalf("expected 0 cached encrypted key sets after PurgeExpiredCachedKeys, got %d", len(got))
+	}
+	if reg.getUserHub(userID) != nil {
+		t.Fatalf("expected empty user hub to be removed after PurgeExpiredCachedKeys")
+	}
+
+	// Verify reconnecting cancels pending expiry, and StartSweeper evicts after disconnect.
+	ws2, err := reg.RegisterWorkstation(userID, "ws-ttl-2")
+	if err != nil {
+		t.Fatalf("RegisterWorkstation ws2: %v", err)
+	}
+	if err := reg.UpdateWorkstationStatus(ws2, &sshcastv1.WorkstationStatus{
+		KeyTags:       [][]byte{testKeyTag(0xad)},
+		EncryptedKeys: testSymmetricEnvelope(0xad),
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws2: %v", err)
+	}
+	reg.UnregisterWorkstation(ws2)
+
+	ws3, err := reg.RegisterWorkstation(userID, "ws-ttl-3")
+	if err != nil {
+		t.Fatalf("RegisterWorkstation ws3: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := reg.GetEncryptedIdentities(userID); len(got) != 1 {
+		t.Fatalf("expected reconnecting workstation to pause cached-key expiry, got %d", len(got))
+	}
+
+	// Disconnect ws3 and let background sweeper clean up.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg.StartSweeper(ctx, 20*time.Millisecond)
+	reg.UnregisterWorkstation(ws3)
+
+	time.Sleep(180 * time.Millisecond)
+	if reg.getUserHub(userID) != nil {
+		t.Fatalf("expected StartSweeper to evict expired user hub")
+	}
+}
+
+func TestZellijRoutingDoesNotMutateSignedNodeIDs(t *testing.T) {
+	reg := NewRegistry(200*time.Millisecond, 2*time.Second)
+	userID := "sc_u_zellij"
+
+	ws, err := reg.RegisterWorkstation(userID, "workstation-1")
+	if err != nil {
+		t.Fatalf("RegisterWorkstation: %v", err)
+	}
+	rs, err := reg.RegisterRelay(userID, "sunduk.infra.local")
+	if err != nil {
+		t.Fatalf("RegisterRelay: %v", err)
+	}
+
+	// Plaintext RelayZellijStatus must be ignored.
+	reg.UpdateRelayZellijStatus(rs, &sshcastv1.RelayZellijStatus{
+		NodeId:        "sunduk.infra.local",
+		ZellijEnabled: true,
+		Sessions:      []*sshcastv1.ZellijSessionInfo{{Name: "dev"}},
+	})
+	select {
+	case msg := <-ws.SendCh:
+		t.Fatalf("expected plaintext RelayZellijStatus to be ignored, got %+v", msg)
+	default:
+	}
+
+	// Valid E2EE RelayZellijStatus is preserved and broadcast.
+	encEnv := testKemEnvelope(0x99)
+	reg.UpdateRelayZellijStatus(rs, &sshcastv1.RelayZellijStatus{
+		NodeId:          "sunduk.infra.local",
+		UpdatedAtUnixMs: 4242,
+		EncryptedStatus: encEnv,
+		RelaySignature:  []byte("relay-sig"),
+	})
+	select {
+	case msg := <-ws.SendCh:
+		hosts := msg.GetZellijHostList().GetHosts()
+		if len(hosts) != 1 || hosts[0].GetEncryptedStatus() == nil || !bytes.Equal(hosts[0].GetRelaySignature(), []byte("relay-sig")) {
+			t.Fatalf("unexpected ZellijHostList: %+v", hosts)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ZellijHostList")
+	}
+
+	// Short hostname OPEN must NOT match or mutate RelayNodeId; server replies with CLOSE error.
+	reg.RouteZellijFrameFromClient(userID, "workstation-1", &sshcastv1.ZellijTunnelFrame{
+		TunnelId:     "tun-short",
+		RelayNodeId:  "sunduk",
+		ClientNodeId: "workstation-1",
+		FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		Payload:      []byte("offer"),
+	})
+	select {
+	case msg := <-rs.SendCh:
+		t.Fatalf("short hostname frame must not reach relay, got %+v", msg)
+	default:
+	}
+	select {
+	case msg := <-ws.SendCh:
+		closeFrame := msg.GetZellijFrame()
+		if closeFrame == nil || closeFrame.GetFrameType() != sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_CLOSE || closeFrame.GetErrorMessage() == "" {
+			t.Fatalf("expected server-generated error CLOSE frame, got %+v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for server-generated error CLOSE frame")
+	}
+
+	// Case-mismatched RelayNodeId must also be rejected without mutation.
+	reg.RouteZellijFrameFromClient(userID, "workstation-1", &sshcastv1.ZellijTunnelFrame{
+		TunnelId:     "tun-case",
+		RelayNodeId:  "SUNDUK.INFRA.LOCAL",
+		ClientNodeId: "workstation-1",
+		FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		Payload:      []byte("offer"),
+	})
+	select {
+	case msg := <-rs.SendCh:
+		t.Fatalf("case-mismatched frame must not reach relay, got %+v", msg)
+	default:
+	}
+	<-ws.SendCh // drain server CLOSE
+
+	// Exact verbatim match routes untouched.
+	exactFrame := &sshcastv1.ZellijTunnelFrame{
+		TunnelId:        "tun-exact",
+		RelayNodeId:     "sunduk.infra.local",
+		ClientNodeId:    "workstation-1",
+		FrameType:       sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		Payload:         []byte("encrypted-open"),
+		SenderSignature: []byte("sig"),
+	}
+	reg.RouteZellijFrameFromClient(userID, "workstation-1", exactFrame)
+	select {
+	case msg := <-rs.SendCh:
+		got := msg.GetZellijFrame()
+		if got.GetRelayNodeId() != "sunduk.infra.local" || got.GetClientNodeId() != "workstation-1" || !bytes.Equal(got.GetSenderSignature(), []byte("sig")) {
+			t.Fatalf("expected untouched frame at relay, got %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for exact frame at relay")
 	}
 }
 
@@ -263,15 +511,16 @@ func TestRegistrySafetyLimitsAndReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterRelay relay-3 after unregister: %v", err)
 	}
-	_ = r1Reconnect
-	_ = r3
 
 	// 3. Pending SignRequest cap (MaxPendingSignsPerUser = 2)
-	key := &sshcastv1.PublicKey{KeyBlob: []byte("ssh-ed25519-cap-key"), KeyType: "ssh-ed25519"}
-	reg.UpdateWorkstationStatus(ws1Reconnect, &sshcastv1.WorkstationStatus{
+	keyTag := testKeyTag(0x5a)
+	if err := reg.UpdateWorkstationStatus(ws1Reconnect, &sshcastv1.WorkstationStatus{
 		LastInputEpochMs: 5000,
-		Keys:             []*sshcastv1.PublicKey{key},
-	})
+		KeyTags:          [][]byte{keyTag},
+		EncryptedKeys:    testSymmetricEnvelope(0x5a),
+	}); err != nil {
+		t.Fatalf("UpdateWorkstationStatus ws1Reconnect: %v", err)
+	}
 	// Disconnect ws3 so only ws1Reconnect receives prompts cleanly.
 	reg.UnregisterWorkstation(ws3)
 
@@ -283,15 +532,17 @@ func TestRegistrySafetyLimitsAndReconnect(t *testing.T) {
 	res2Ch := make(chan signResult, 1)
 	go func() {
 		resp, err := reg.RouteSignRequest(context.Background(), u1, &sshcastv1.SignRequest{
-			RequestId: "pending-1",
-			KeyBlob:   key.GetKeyBlob(),
+			RequestId:        "pending-1",
+			KeyTag:           keyTag,
+			EncryptedPayload: testKemEnvelope(0x01),
 		})
 		res1Ch <- signResult{resp: resp, err: err}
 	}()
 	go func() {
 		resp, err := reg.RouteSignRequest(context.Background(), u1, &sshcastv1.SignRequest{
-			RequestId: "pending-2",
-			KeyBlob:   key.GetKeyBlob(),
+			RequestId:        "pending-2",
+			KeyTag:           keyTag,
+			EncryptedPayload: testKemEnvelope(0x02),
 		})
 		res2Ch <- signResult{resp: resp, err: err}
 	}()
@@ -315,24 +566,24 @@ func TestRegistrySafetyLimitsAndReconnect(t *testing.T) {
 
 	// Third concurrent SignRequest must be rejected immediately with ErrTooManyPendingSigns.
 	if _, err := reg.RouteSignRequest(context.Background(), u1, &sshcastv1.SignRequest{
-		RequestId: "pending-3",
-		KeyBlob:   key.GetKeyBlob(),
+		RequestId:        "pending-3",
+		KeyTag:           keyTag,
+		EncryptedPayload: testKemEnvelope(0x03),
 	}); !errors.Is(err, ErrTooManyPendingSigns) {
 		t.Fatalf("expected ErrTooManyPendingSigns, got %v", err)
 	}
 
-	// Approve both in-flight requests to release pending slots.
+	// Respond to both in-flight requests to release pending slots.
 	for _, reqID := range []string{"pending-1", "pending-2"} {
 		reg.HandleSignResponse(u1, "ws-1", &sshcastv1.SignResponse{
-			RequestId:       reqID,
-			Approved:        true,
-			SignatureBlob:   []byte("sig-" + reqID),
-			HandledByNodeId: "ws-1",
+			RequestId:        reqID,
+			EncryptedPayload: testKemEnvelope(0x88),
+			HandledByNodeId:  "ws-1",
 		})
 	}
 	for _, ch := range []chan signResult{res1Ch, res2Ch} {
 		res := <-ch
-		if res.err != nil || !res.resp.GetApproved() {
+		if res.err != nil || res.resp.GetEncryptedPayload() == nil {
 			t.Fatalf("expected pending SignRequest to succeed, got resp=%+v err=%v", res.resp, res.err)
 		}
 	}
@@ -353,12 +604,12 @@ func TestRegistrySafetyLimitsAndReconnect(t *testing.T) {
 		t.Fatalf("expected existing user u2 to still register relay, got %v", err)
 	}
 
-	// Disconnecting all sessions for u1 (even with cachedKeys present) frees the user slot for u3.
+	// Disconnecting all sessions for u1 (even with cachedEncryptedKeySets present) frees the user slot for u3.
 	reg.UnregisterWorkstation(ws1Reconnect)
 	reg.UnregisterRelay(r1Reconnect)
 	reg.UnregisterRelay(r3)
-	if len(reg.GetIdentities(u1)) != 1 {
-		t.Fatalf("expected u1 cached keys to still be available while capacity exists")
+	if len(reg.GetEncryptedIdentities(u1)) != 1 {
+		t.Fatalf("expected u1 cached encrypted key sets to still be available while capacity exists")
 	}
 	wsU3, err := reg.RegisterWorkstation(u3, "ws-u3")
 	if err != nil {
@@ -367,4 +618,3 @@ func TestRegistrySafetyLimitsAndReconnect(t *testing.T) {
 	reg.UnregisterWorkstation(wsU2)
 	reg.UnregisterWorkstation(wsU3)
 }
-

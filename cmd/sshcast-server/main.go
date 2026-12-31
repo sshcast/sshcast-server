@@ -72,6 +72,9 @@ func main() {
 		MaxPendingSignsPerUser: cfg.MaxPendingSignsPerUser,
 		MaxUsers:               cfg.MaxUsers,
 	})
+	sweeperCtx, sweeperCancel := context.WithCancel(context.Background())
+	defer sweeperCancel()
+	registry.StartSweeper(sweeperCtx, 10*time.Minute)
 	sshcastSrv := server.New(cfg, registry)
 
 	grpcOpts := []grpc.ServerOption{
@@ -156,6 +159,7 @@ func main() {
 	case sig := <-sigCh:
 		log.Printf("[sshcast-server] Received signal %v, shutting down...", sig)
 		_, _ = daemon.SdNotify(false, daemon.SdNotifyStopping)
+		sweeperCancel()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		grpcServer.Stop()

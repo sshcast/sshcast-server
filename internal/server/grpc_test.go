@@ -40,13 +40,51 @@ func legacyKeypair(seedByte byte) ([]byte, *auth.PrivateKey) {
 	return priv.PublicKeyBytes(), priv
 }
 
+func testUserEncPubkey(seed byte) []byte {
+	pk := make([]byte, auth.HybridKemPubkeySize)
+	pk[0] = auth.KemAlgHybridV3
+	pk[1] = 0x04
+	copy(pk[2:], bytes.Repeat([]byte{seed}, 32))
+	return pk
+}
+
+func testSymmetricEnvelope(tag byte) *sshcastv1.EncryptedEnvelope {
+	return &sshcastv1.EncryptedEnvelope{
+		Version:    auth.E2EEVersionV3,
+		Nonce:      bytes.Repeat([]byte{tag}, auth.AEADNonceSize),
+		Ciphertext: bytes.Repeat([]byte{tag ^ 0x55}, auth.AEADTagSize+24),
+	}
+}
+
+func testKemEnvelope(tag byte) *sshcastv1.EncryptedEnvelope {
+	encap := make([]byte, auth.HybridKemEncapSize)
+	encap[0] = auth.KemAlgHybridV3
+	encap[1] = 0x04
+	return &sshcastv1.EncryptedEnvelope{
+		Version:          auth.E2EEVersionV3,
+		KemEncapsulation: encap,
+		Nonce:            bytes.Repeat([]byte{tag}, auth.AEADNonceSize),
+		Ciphertext:       bytes.Repeat([]byte{tag ^ 0x33}, auth.AEADTagSize+24),
+	}
+}
+
+func testKeyTag(b byte) []byte {
+	return bytes.Repeat([]byte{b}, auth.KeyTagSize)
+}
+
 func makeSignedGrantAndAuth(t *testing.T, userPriv *auth.PrivateKey, nodePub []byte, nodePriv *auth.PrivateKey, nodeID string, role sshcastv1.NodeRole) (*sshcastv1.NodeGrant, *sshcastv1.NodeAuth) {
+	t.Helper()
+	return makeSignedGrantAndAuthWithEnc(t, userPriv, nodePub, nodePriv, nodeID, role, testUserEncPubkey(0xef))
+}
+
+func makeSignedGrantAndAuthWithEnc(t *testing.T, userPriv *auth.PrivateKey, nodePub []byte, nodePriv *auth.PrivateKey, nodeID string, role sshcastv1.NodeRole, userEncPubkey []byte) (*sshcastv1.NodeGrant, *sshcastv1.NodeAuth) {
 	t.Helper()
 	grant := &sshcastv1.NodeGrant{
 		NodeId:          nodeID,
 		Role:            role,
 		NodePubkey:      nodePub,
 		IssuedAtUnixSec: uint64(time.Now().Unix() - 60),
+		UserEncPubkey:   userEncPubkey,
 	}
 	if err := auth.SignNodeGrant(grant, userPriv); err != nil {
 		t.Fatalf("SignNodeGrant: %v", err)
@@ -62,8 +100,31 @@ func makeSignedGrantAndAuth(t *testing.T, userPriv *auth.PrivateKey, nodePub []b
 	return grant, nodeAuth
 }
 
+func signZellijFrame(t *testing.T, f *sshcastv1.ZellijTunnelFrame, senderGrant *sshcastv1.NodeGrant, senderPriv *auth.PrivateKey) {
+	t.Helper()
+	f.SenderGrant = senderGrant
+	sig, err := senderPriv.SignMessage(auth.CanonicalZellijFrameBytes(f))
+	if err != nil {
+		t.Fatalf("SignMessage zellij frame: %v", err)
+	}
+	f.SenderSignature = sig
+}
+
+func makeSignedE2EESignResponse(t *testing.T, reqID string, clientGrant *sshcastv1.NodeGrant, clientPriv *auth.PrivateKey, tag byte) *sshcastv1.SignResponse {
+	t.Helper()
+	resp := &sshcastv1.SignResponse{
+		RequestId:        reqID,
+		EncryptedPayload: testKemEnvelope(tag),
+		ClientGrant:      clientGrant,
+	}
+	if err := auth.SignSignResponse(resp, clientPriv); err != nil {
+		t.Fatalf("SignSignResponse: %v", err)
+	}
+	return resp
+}
+
 func TestSignAckFailoverAndIdentities(t *testing.T) {
-	userPub, userPriv := keypair(0x10)
+	_, userPriv := keypair(0x10)
 	ws1Pub, ws1Priv := keypair(0x21)
 	ws2Pub, ws2Priv := keypair(0x22)
 	relayPub, relayPriv := keypair(0x31)
@@ -72,7 +133,6 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	cfg.AllowAnyUser = true
 	cfg.SignAckTimeoutMs = 120
 	cfg.SignResponseTimeoutMs = 5000
-	_ = userPub
 
 	reg := hub.NewRegistry(cfg.SignAckTimeout(), cfg.SignResponseTimeout())
 	srv := New(cfg, reg)
@@ -98,6 +158,9 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	keyTag := testKeyTag(0x11)
+	envKeys := testSymmetricEnvelope(0x12)
+
 	// Connect Workstation 1 (macbook-asleep: higher last_input_epoch_ms, but will NOT send SignAck)
 	_, ws1Auth := makeSignedGrantAndAuth(t, userPriv, ws1Pub, ws1Priv, "macbook-asleep", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 	stream1, err := client.ConnectWorkstation(ctx)
@@ -116,19 +179,19 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	if err := stream1.Send(&sshcastv1.ClientStreamMessage{
 		Payload: &sshcastv1.ClientStreamMessage_Status{
 			Status: &sshcastv1.WorkstationStatus{
-				LastInputEpochMs: 2000,
-				Os:               "macos",
-				Keys: []*sshcastv1.PublicKey{
-					{KeyBlob: []byte("key-1"), Comment: "pavel@mac", KeyType: "ssh-ed25519"},
-				},
+				LastInputEpochMs:    2000,
+				Os:                  "macos",
+				KeyTags:             [][]byte{keyTag},
+				EncryptedKeys:       envKeys,
+				KeysUpdatedAtUnixMs: 2001,
 			},
 		},
 	}); err != nil {
 		t.Fatalf("stream1 Send status: %v", err)
 	}
 
-	// Connect Workstation 2 (win-desktop: lower last_input_epoch_ms=1000, WILL send SignAck and SignResponse)
-	_, ws2Auth := makeSignedGrantAndAuth(t, userPriv, ws2Pub, ws2Priv, "win-desktop", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	// Connect Workstation 2 (win-desktop: lower last_input_epoch_ms=1000, WILL send SignAck and signed E2EE SignResponse)
+	ws2Grant, ws2Auth := makeSignedGrantAndAuth(t, userPriv, ws2Pub, ws2Priv, "win-desktop", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 	stream2, err := client.ConnectWorkstation(ctx)
 	if err != nil {
 		t.Fatalf("ConnectWorkstation 2: %v", err)
@@ -155,17 +218,21 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	// Give server a moment to process status frames
 	time.Sleep(30 * time.Millisecond)
 
-	// Relay fetches identities
+	// Relay fetches identities: plaintext Keys must be empty, EncryptedKeySets holds ws1's encrypted set.
 	relayGrant, relayAuth := makeSignedGrantAndAuth(t, userPriv, relayPub, relayPriv, "server-x.local", sshcastv1.NodeRole_NODE_ROLE_RELAY)
 	idResp, err := client.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: relayAuth})
 	if err != nil {
 		t.Fatalf("GetIdentities: %v", err)
 	}
-	if len(idResp.GetKeys()) != 1 || idResp.GetKeys()[0].GetComment() != "pavel@mac" {
-		t.Fatalf("unexpected keys: %+v", idResp.GetKeys())
+	if len(idResp.GetKeys()) != 0 {
+		t.Fatalf("expected plaintext Keys to be empty, got %+v", idResp.GetKeys())
+	}
+	sets := idResp.GetEncryptedKeySets()
+	if len(sets) != 1 || sets[0].GetNodeId() != "macbook-asleep" || !bytes.Equal(sets[0].GetEncryptedKeys().GetCiphertext(), envKeys.GetCiphertext()) {
+		t.Fatalf("unexpected encrypted key sets: %+v", sets)
 	}
 
-	// Workstation 2 background loop: immediately SignAck, then SignResponse
+	// Workstation 2 background loop: immediately SignAck, then signed E2EE SignResponse
 	go func() {
 		for {
 			msg, err := stream2.Recv()
@@ -181,11 +248,7 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 				time.Sleep(40 * time.Millisecond)
 				_ = stream2.Send(&sshcastv1.ClientStreamMessage{
 					Payload: &sshcastv1.ClientStreamMessage_SignResponse{
-						SignResponse: &sshcastv1.SignResponse{
-							RequestId:     sr.GetRequestId(),
-							Approved:      true,
-							SignatureBlob: []byte("valid-ssh-signature"),
-						},
+						SignResponse: makeSignedE2EESignResponse(t, sr.GetRequestId(), ws2Grant, ws2Priv, 0x7a),
 					},
 				})
 				return
@@ -193,20 +256,14 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 		}
 	}()
 
-	// Relay sends SignRequest
+	// Relay sends E2EE SignRequest
 	signReq := &sshcastv1.SignRequest{
-		RequestId:       "req-failover-1",
-		TimestampUnixMs: uint64(time.Now().UnixMilli()),
-		KeyBlob:         []byte("key-1"),
-		Data:            []byte("challenge"),
-		ProcessContext: &sshcastv1.ProcessContext{
-			Hostname: "server-x.local",
-			Uid:      1000,
-			Pid:      1234,
-			Comm:     "ssh",
-		},
-		RelayGrant: relayGrant,
-		Auth:       relayAuth,
+		RequestId:        "req-failover-1",
+		TimestampUnixMs:  uint64(time.Now().UnixMilli()),
+		KeyTag:           keyTag,
+		EncryptedPayload: testKemEnvelope(0x55),
+		RelayGrant:       relayGrant,
+		Auth:             relayAuth,
 	}
 	if err := auth.SignSignRequest(signReq, relayPriv); err != nil {
 		t.Fatalf("SignSignRequest: %v", err)
@@ -216,8 +273,8 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sign RPC error: %v", err)
 	}
-	if !signResp.GetApproved() || string(signResp.GetSignatureBlob()) != "valid-ssh-signature" {
-		t.Fatalf("unexpected SignResponse: %+v", signResp)
+	if err := auth.VerifySignResponse(signResp, uint64(time.Now().Unix())); err != nil {
+		t.Fatalf("expected valid signed E2EE SignResponse, got err: %v", err)
 	}
 	if signResp.GetHandledByNodeId() != "win-desktop" {
 		t.Fatalf("expected HandledByNodeId='win-desktop', got %q", signResp.GetHandledByNodeId())
@@ -235,11 +292,10 @@ func TestSignAckFailoverAndIdentities(t *testing.T) {
 	if msg2.GetCancelSignRequest().GetRequestId() != "req-failover-1" {
 		t.Fatalf("unexpected CancelSignRequest ID: %s", msg2.GetCancelSignRequest().GetRequestId())
 	}
-	_ = userPub
 }
 
 func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
-	_, userPriv := keypair(0x40)
+	userPub, userPriv := keypair(0x40)
 	wsPub, wsPriv := keypair(0x41)
 	relayPub, relayPriv := keypair(0x42)
 
@@ -270,7 +326,7 @@ func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
 	defer cancel()
 
 	// 1. Connect Workstation
-	_, wsAuth := makeSignedGrantAndAuth(t, userPriv, wsPub, wsPriv, "workstation-1", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	wsGrant, wsAuth := makeSignedGrantAndAuth(t, userPriv, wsPub, wsPriv, "workstation-1", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 	wsStream, err := client.ConnectWorkstation(ctx)
 	if err != nil {
 		t.Fatalf("ConnectWorkstation: %v", err)
@@ -285,7 +341,7 @@ func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
 	}
 
 	// 2. Connect Relay with Zellij enabled
-	_, relayAuth := makeSignedGrantAndAuth(t, userPriv, relayPub, relayPriv, "sunduk.infra.local", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	relayGrant, relayAuth := makeSignedGrantAndAuth(t, userPriv, relayPub, relayPriv, "sunduk.infra.local", sshcastv1.NodeRole_NODE_ROLE_RELAY)
 	relayStream, err := client.ConnectRelay(ctx)
 	if err != nil {
 		t.Fatalf("ConnectRelay: %v", err)
@@ -299,17 +355,18 @@ func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
 		t.Fatalf("relayStream Recv heartbeat: %v", err)
 	}
 
-	// 3. Relay publishes ZellijStatus -> Workstation automatically receives ZellijHostList
+	// 3. Relay publishes signed E2EE ZellijStatus -> Workstation automatically receives ZellijHostList intact
+	zs := &sshcastv1.RelayZellijStatus{
+		NodeId:          "sunduk.infra.local",
+		UpdatedAtUnixMs: uint64(time.Now().UnixMilli()),
+		EncryptedStatus: testKemEnvelope(0x44),
+		RelayGrant:      relayGrant,
+	}
+	if err := auth.SignRelayZellijStatus(zs, relayPriv); err != nil {
+		t.Fatalf("SignRelayZellijStatus: %v", err)
+	}
 	if err := relayStream.Send(&sshcastv1.RelayStreamMessage{
-		Payload: &sshcastv1.RelayStreamMessage_ZellijStatus{
-			ZellijStatus: &sshcastv1.RelayZellijStatus{
-				NodeId:        "sunduk.infra.local",
-				ZellijEnabled: true,
-				Sessions: []*sshcastv1.ZellijSessionInfo{
-					{Name: "dev", CreatedInfo: "10m ago", Exited: false},
-				},
-			},
-		},
+		Payload: &sshcastv1.RelayStreamMessage_ZellijStatus{ZellijStatus: zs},
 	}); err != nil {
 		t.Fatalf("relayStream Send ZellijStatus: %v", err)
 	}
@@ -319,40 +376,69 @@ func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
 		t.Fatalf("expected ZellijHostList on wsStream, got %+v, err=%v", wsMsg, err)
 	}
 	hosts := wsMsg.GetZellijHostList().GetHosts()
-	if len(hosts) != 1 || hosts[0].GetNodeId() != "sunduk.infra.local" || len(hosts[0].GetSessions()) != 1 {
+	if len(hosts) != 1 || hosts[0].GetNodeId() != "sunduk.infra.local" {
 		t.Fatalf("unexpected ZellijHostList: %+v", hosts)
 	}
+	if err := auth.VerifyRelayZellijStatus(hosts[0], uint64(time.Now().Unix())); err != nil {
+		t.Fatalf("broadcast RelayZellijStatus failed E2EE signature verification: %v", err)
+	}
 
-	// 4. Workstation routes a ZellijTunnelFrame using short hostname "sunduk" -> Relay receives it
+	// 4. Short hostname OPEN frame is NOT rewritten/routed; server replies with error CLOSE frame.
+	shortOpen := &sshcastv1.ZellijTunnelFrame{
+		TunnelId:     "stream-short",
+		RelayNodeId:  "sunduk",
+		ClientNodeId: "workstation-1",
+		FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		Payload:      bytes.Repeat([]byte{0xaa}, auth.AEADTagSize+4),
+	}
+	signZellijFrame(t, shortOpen, wsGrant, wsPriv)
 	if err := wsStream.Send(&sshcastv1.ClientStreamMessage{
-		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{
-			ZellijFrame: &sshcastv1.ZellijTunnelFrame{
-				TunnelId:    "stream-1",
-				RelayNodeId: "sunduk",
-				FrameType:   sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
-				Payload:     []byte("GET /dev HTTP/1.1\r\n\r\n"),
-			},
-		},
+		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{ZellijFrame: shortOpen},
 	}); err != nil {
-		t.Fatalf("wsStream Send ZellijFrame: %v", err)
+		t.Fatalf("wsStream Send short ZellijFrame: %v", err)
+	}
+	errCloseMsg, err := wsStream.Recv()
+	if err != nil || errCloseMsg.GetZellijFrame() == nil || errCloseMsg.GetZellijFrame().GetFrameType() != sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_CLOSE {
+		t.Fatalf("expected server error CLOSE frame for short relay name, got %+v, err=%v", errCloseMsg, err)
+	}
+
+	// 5. Workstation sends signed OPEN frame with exact RelayNodeId -> Relay receives it with signature still valid!
+	exactOpen := &sshcastv1.ZellijTunnelFrame{
+		TunnelId:     "stream-1",
+		RelayNodeId:  "sunduk.infra.local",
+		ClientNodeId: "workstation-1",
+		FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		Payload:      []byte("encrypted-open-payload"),
+	}
+	signZellijFrame(t, exactOpen, wsGrant, wsPriv)
+	if err := wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{ZellijFrame: exactOpen},
+	}); err != nil {
+		t.Fatalf("wsStream Send exact ZellijFrame: %v", err)
 	}
 
 	relayMsg, err := relayStream.Recv()
 	if err != nil || relayMsg.GetZellijFrame() == nil {
 		t.Fatalf("expected ZellijFrame on relayStream, got %+v, err=%v", relayMsg, err)
 	}
-	if relayMsg.GetZellijFrame().GetClientNodeId() != "workstation-1" || string(relayMsg.GetZellijFrame().GetPayload()) != "GET /dev HTTP/1.1\r\n\r\n" {
-		t.Fatalf("unexpected relay ZellijFrame: %+v", relayMsg.GetZellijFrame())
+	gotOpen := relayMsg.GetZellijFrame()
+	if err := auth.VerifyZellijTunnelFrame(gotOpen, sshcastv1.NodeRole_NODE_ROLE_CLIENT, userPub, uint64(time.Now().Unix())); err != nil {
+		t.Fatalf("received OPEN frame signature invalid (mutated by server?): %v", err)
+	}
+	if gotOpen.GetRelayNodeId() != "sunduk.infra.local" || gotOpen.GetClientNodeId() != "workstation-1" {
+		t.Fatalf("unexpected relay ZellijFrame IDs: %+v", gotOpen)
 	}
 
-	// 5. Relay replies with DATA frame -> Workstation receives it
+	// 6. Relay replies with AEAD-sized DATA frame -> Workstation receives it
+	dataPayload := bytes.Repeat([]byte{0x42}, auth.AEADTagSize+10)
 	if err := relayStream.Send(&sshcastv1.RelayStreamMessage{
 		Payload: &sshcastv1.RelayStreamMessage_ZellijFrame{
 			ZellijFrame: &sshcastv1.ZellijTunnelFrame{
 				TunnelId:     "stream-1",
+				RelayNodeId:  "sunduk.infra.local",
 				ClientNodeId: "workstation-1",
 				FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_DATA,
-				Payload:      []byte("HTTP/1.1 200 OK\r\n\r\n"),
+				Payload:      dataPayload,
 			},
 		},
 	}); err != nil {
@@ -363,8 +449,300 @@ func TestZellijHostDiscoveryAndTunnelRouting(t *testing.T) {
 	if err != nil || wsReply.GetZellijFrame() == nil {
 		t.Fatalf("expected reply ZellijFrame on wsStream, got %+v, err=%v", wsReply, err)
 	}
-	if string(wsReply.GetZellijFrame().GetPayload()) != "HTTP/1.1 200 OK\r\n\r\n" {
-		t.Fatalf("unexpected wsReply data: %q", string(wsReply.GetZellijFrame().GetPayload()))
+	if !bytes.Equal(wsReply.GetZellijFrame().GetPayload(), dataPayload) {
+		t.Fatalf("unexpected wsReply data length: %d", len(wsReply.GetZellijFrame().GetPayload()))
+	}
+}
+
+func TestStrictE2EERejections(t *testing.T) {
+	_, userPriv := keypair(0x50)
+	wsPub, wsPriv := keypair(0x51)
+	wsOtherPub, wsOtherPriv := keypair(0x52)
+	relayPub, relayPriv := keypair(0x53)
+	_, otherUserPriv := keypair(0x54)
+	otherWsPub, otherWsPriv := keypair(0x55)
+
+	cfg := config.Default()
+	cfg.AllowAnyUser = true
+	cfg.SignAckTimeoutMs = 500
+	cfg.SignResponseTimeoutMs = 2000
+	reg := hub.NewRegistry(cfg.SignAckTimeout(), cfg.SignResponseTimeout())
+	srv := New(cfg, reg)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	grpcServer := grpc.NewServer()
+	sshcastv1.RegisterSshcastServiceServer(grpcServer, srv)
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer conn.Close()
+	client := sshcastv1.NewSshcastServiceClient(conn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Non-E2EE grant rejected in verifyCaller with upgrade message.
+	_, nonE2EEAuth := makeSignedGrantAndAuthWithEnc(t, userPriv, relayPub, relayPriv, "old-relay", sshcastv1.NodeRole_NODE_ROLE_RELAY, nil)
+	_, err = client.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: nonE2EEAuth})
+	if status.Code(err) != codes.PermissionDenied || !strings.Contains(status.Convert(err).Message(), "upgrade client/relay to v0.3.0 (E2EE required)") {
+		t.Fatalf("expected PermissionDenied upgrade error for non-E2EE grant, got %v", err)
+	}
+
+	// 2. Plaintext WorkstationStatus disconnects with InvalidArgument.
+	wsGrant, wsAuth := makeSignedGrantAndAuth(t, userPriv, wsPub, wsPriv, "ws-e2ee", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	badWsStream, err := client.ConnectWorkstation(ctx)
+	if err != nil {
+		t.Fatalf("ConnectWorkstation bad: %v", err)
+	}
+	if err := badWsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_AuthHandshake{AuthHandshake: wsAuth},
+	}); err != nil {
+		t.Fatalf("badWsStream handshake: %v", err)
+	}
+	if _, err := badWsStream.Recv(); err != nil {
+		t.Fatalf("badWsStream heartbeat: %v", err)
+	}
+	if err := badWsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_Status{
+			Status: &sshcastv1.WorkstationStatus{
+				Keys: []*sshcastv1.PublicKey{{KeyBlob: []byte("plain-ssh-key")}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("badWsStream Send plaintext status: %v", err)
+	}
+	if _, err := badWsStream.Recv(); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument disconnect for plaintext WorkstationStatus, got %v", err)
+	}
+
+	// 3. Connect valid E2EE workstation and relay.
+	wsStream, err := client.ConnectWorkstation(ctx)
+	if err != nil {
+		t.Fatalf("ConnectWorkstation: %v", err)
+	}
+	if err := wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_AuthHandshake{AuthHandshake: wsAuth},
+	}); err != nil {
+		t.Fatalf("wsStream handshake: %v", err)
+	}
+	if _, err := wsStream.Recv(); err != nil {
+		t.Fatalf("wsStream heartbeat: %v", err)
+	}
+	keyTag := testKeyTag(0x90)
+	if err := wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_Status{
+			Status: &sshcastv1.WorkstationStatus{
+				ForceActive:   true,
+				KeyTags:       [][]byte{keyTag},
+				EncryptedKeys: testSymmetricEnvelope(0x90),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("wsStream status: %v", err)
+	}
+
+	relayGrant, relayAuth := makeSignedGrantAndAuth(t, userPriv, relayPub, relayPriv, "relay-e2ee", sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	relayStream, err := client.ConnectRelay(ctx)
+	if err != nil {
+		t.Fatalf("ConnectRelay: %v", err)
+	}
+	if err := relayStream.Send(&sshcastv1.RelayStreamMessage{
+		Payload: &sshcastv1.RelayStreamMessage_AuthHandshake{AuthHandshake: relayAuth},
+	}); err != nil {
+		t.Fatalf("relayStream handshake: %v", err)
+	}
+	if _, err := relayStream.Recv(); err != nil {
+		t.Fatalf("relayStream heartbeat: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// 4. Plaintext SignRequest rejected with PermissionDenied.
+	plainSignReq := &sshcastv1.SignRequest{
+		RequestId:       "req-plain",
+		TimestampUnixMs: uint64(time.Now().UnixMilli()),
+		KeyBlob:         []byte("plain-blob"),
+		Data:            []byte("plain-data"),
+		ProcessContext:  &sshcastv1.ProcessContext{Hostname: "relay-e2ee"},
+		RelayGrant:      relayGrant,
+		Auth:            relayAuth,
+	}
+	if err := auth.SignSignRequest(plainSignReq, relayPriv); err != nil {
+		t.Fatalf("SignSignRequest plain: %v", err)
+	}
+	if _, err := client.Sign(ctx, plainSignReq); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for plaintext SignRequest, got %v", err)
+	}
+
+	// 5. Plaintext & mismatched SignResponses are dropped; valid signed E2EE SignResponse is delivered.
+	wsOtherGrant, _ := makeSignedGrantAndAuth(t, userPriv, wsOtherPub, wsOtherPriv, "ws-other", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	otherUserWsGrant, _ := makeSignedGrantAndAuth(t, otherUserPriv, otherWsPub, otherWsPriv, "ws-e2ee", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+
+	go func() {
+		msg, err := wsStream.Recv()
+		if err != nil || msg.GetSignRequest() == nil {
+			return
+		}
+		reqID := msg.GetSignRequest().GetRequestId()
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_SignAck{SignAck: &sshcastv1.SignAck{RequestId: reqID}},
+		})
+		// Send plaintext SignResponse (must be dropped).
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_SignResponse{
+				SignResponse: &sshcastv1.SignResponse{
+					RequestId:     reqID,
+					Approved:      true,
+					SignatureBlob: []byte("plain-sig"),
+				},
+			},
+		})
+		// Send valid E2EE SignResponse signed by wrong node_id (must be dropped).
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_SignResponse{
+				SignResponse: makeSignedE2EESignResponse(t, reqID, wsOtherGrant, wsOtherPriv, 0x02),
+			},
+		})
+		// Send valid E2EE SignResponse signed by wrong user_pubkey (must be dropped).
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_SignResponse{
+				SignResponse: makeSignedE2EESignResponse(t, reqID, otherUserWsGrant, otherWsPriv, 0x03),
+			},
+		})
+		time.Sleep(40 * time.Millisecond)
+		// Finally send valid signed E2EE SignResponse.
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_SignResponse{
+				SignResponse: makeSignedE2EESignResponse(t, reqID, wsGrant, wsPriv, 0x09),
+			},
+		})
+	}()
+
+	e2eeReq := &sshcastv1.SignRequest{
+		RequestId:        "req-e2ee-drop-test",
+		TimestampUnixMs:  uint64(time.Now().UnixMilli()),
+		KeyTag:           keyTag,
+		EncryptedPayload: testKemEnvelope(0x55),
+		RelayGrant:       relayGrant,
+		Auth:             relayAuth,
+	}
+	if err := auth.SignSignRequest(e2eeReq, relayPriv); err != nil {
+		t.Fatalf("SignSignRequest e2ee: %v", err)
+	}
+	resp, err := client.Sign(ctx, e2eeReq)
+	if err != nil {
+		t.Fatalf("Sign RPC error: %v", err)
+	}
+	wantEnv := testKemEnvelope(0x09)
+	if !bytes.Equal(resp.GetEncryptedPayload().GetCiphertext(), wantEnv.GetCiphertext()) {
+		t.Fatalf("expected only valid signed E2EE SignResponse (tag 0x09) to be delivered, got %+v", resp)
+	}
+
+	// 6. Plaintext RelayZellijStatus dropped; valid signed E2EE status delivered.
+	if err := relayStream.Send(&sshcastv1.RelayStreamMessage{
+		Payload: &sshcastv1.RelayStreamMessage_ZellijStatus{
+			ZellijStatus: &sshcastv1.RelayZellijStatus{
+				NodeId:        "relay-e2ee",
+				ZellijEnabled: true,
+				Sessions:      []*sshcastv1.ZellijSessionInfo{{Name: "leaked"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("relayStream Send plaintext status: %v", err)
+	}
+
+	validStatus := &sshcastv1.RelayZellijStatus{
+		NodeId:          "relay-e2ee",
+		UpdatedAtUnixMs: uint64(time.Now().UnixMilli()),
+		EncryptedStatus: testKemEnvelope(0x81),
+		RelayGrant:      relayGrant,
+	}
+	if err := auth.SignRelayZellijStatus(validStatus, relayPriv); err != nil {
+		t.Fatalf("SignRelayZellijStatus: %v", err)
+	}
+	if err := relayStream.Send(&sshcastv1.RelayStreamMessage{
+		Payload: &sshcastv1.RelayStreamMessage_ZellijStatus{ZellijStatus: validStatus},
+	}); err != nil {
+		t.Fatalf("relayStream Send valid status: %v", err)
+	}
+
+	wsHostMsg, err := wsStream.Recv()
+	if err != nil || wsHostMsg.GetZellijHostList() == nil {
+		t.Fatalf("expected valid ZellijHostList, got %+v, err=%v", wsHostMsg, err)
+	}
+	hosts := wsHostMsg.GetZellijHostList().GetHosts()
+	if len(hosts) != 1 || hosts[0].GetZellijEnabled() || len(hosts[0].GetSessions()) != 0 ||
+		!bytes.Equal(hosts[0].GetEncryptedStatus().GetCiphertext(), testKemEnvelope(0x81).GetCiphertext()) {
+		t.Fatalf("expected only valid E2EE RelayZellijStatus, got %+v", hosts)
+	}
+
+	// 7. Unsigned control frames and short-payload DATA/CLOSE frames are dropped.
+	for _, ft := range []sshcastv1.ZellijFrameType{
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN_ACK,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_P2P_OFFER,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_P2P_ANSWER,
+	} {
+		_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+			Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{
+				ZellijFrame: &sshcastv1.ZellijTunnelFrame{
+					TunnelId:     "unsigned-ctrl",
+					RelayNodeId:  "relay-e2ee",
+					ClientNodeId: "ws-e2ee",
+					FrameType:    ft,
+					Payload:      bytes.Repeat([]byte{0xaa}, auth.AEADTagSize+4),
+				},
+			},
+		})
+	}
+	_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{
+			ZellijFrame: &sshcastv1.ZellijTunnelFrame{
+				TunnelId:     "short-data",
+				RelayNodeId:  "relay-e2ee",
+				ClientNodeId: "ws-e2ee",
+				FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_DATA,
+				Payload:      []byte("too-short"),
+			},
+		},
+	})
+	_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{
+			ZellijFrame: &sshcastv1.ZellijTunnelFrame{
+				TunnelId:     "short-close",
+				RelayNodeId:  "relay-e2ee",
+				ClientNodeId: "ws-e2ee",
+				FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_CLOSE,
+				Payload:      []byte("short"),
+			},
+		},
+	})
+	// Follow with one valid DATA frame sentinel; relay must receive ONLY the sentinel.
+	sentinel := bytes.Repeat([]byte{0xfe}, auth.AEADTagSize+2)
+	_ = wsStream.Send(&sshcastv1.ClientStreamMessage{
+		Payload: &sshcastv1.ClientStreamMessage_ZellijFrame{
+			ZellijFrame: &sshcastv1.ZellijTunnelFrame{
+				TunnelId:     "valid-sentinel",
+				RelayNodeId:  "relay-e2ee",
+				ClientNodeId: "ws-e2ee",
+				FrameType:    sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_DATA,
+				Payload:      sentinel,
+			},
+		},
+	})
+
+	relayFrameMsg, err := relayStream.Recv()
+	if err != nil || relayFrameMsg.GetZellijFrame() == nil {
+		t.Fatalf("expected sentinel DATA frame on relayStream, got %+v, err=%v", relayFrameMsg, err)
+	}
+	if relayFrameMsg.GetZellijFrame().GetTunnelId() != "valid-sentinel" {
+		t.Fatalf("unsigned/short Zellij frame leaked to relay: %+v", relayFrameMsg.GetZellijFrame())
 	}
 }
 
@@ -422,7 +800,7 @@ func TestBrowserWasmWebSocketWorkstationAndWebHandler(t *testing.T) {
 	}
 
 	// 2. Connect Browser WASM Workstation over WebSocket (/ws/workstation)
-	_, wsAuth := makeSignedGrantAndAuth(t, userPriv, wsPub, wsPriv, "chrome-wasm-node", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	wsGrant, wsAuth := makeSignedGrantAndAuth(t, userPriv, wsPub, wsPriv, "chrome-wasm-node", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 
 	wsURL := "ws://" + strings.TrimPrefix(httpSrv.URL, "http://") + "/ws/workstation"
 	wsConn, err := websocket.Dial(wsURL, "", httpSrv.URL)
@@ -448,21 +826,17 @@ func TestBrowserWasmWebSocketWorkstationAndWebHandler(t *testing.T) {
 		},
 	})
 
-	testKeyBlob := []byte("ssh-ed25519-test-key-blob-for-ws")
+	testTag := testKeyTag(0x63)
+	testEnv := testSymmetricEnvelope(0x63)
 	sendClientFrame(&sshcastv1.ClientStreamMessage{
 		Payload: &sshcastv1.ClientStreamMessage_Status{
 			Status: &sshcastv1.WorkstationStatus{
-				LastInputEpochMs: uint64(time.Now().UnixMilli()),
-				ForceActive:      true,
-				Os:               "browser-wasm",
-				Keys: []*sshcastv1.PublicKey{
-					{
-						KeyBlob:           testKeyBlob,
-						KeyType:           "ssh-ed25519",
-						FingerprintSha256: "SHA256:test-ws-fp",
-						Comment:           "browser@chrome",
-					},
-				},
+				LastInputEpochMs:    uint64(time.Now().UnixMilli()),
+				ForceActive:         true,
+				Os:                  "browser-wasm",
+				KeyTags:             [][]byte{testTag},
+				EncryptedKeys:       testEnv,
+				KeysUpdatedAtUnixMs: uint64(time.Now().UnixMilli()),
 			},
 		},
 	})
@@ -486,12 +860,7 @@ func TestBrowserWasmWebSocketWorkstationAndWebHandler(t *testing.T) {
 				})
 				sendClientFrame(&sshcastv1.ClientStreamMessage{
 					Payload: &sshcastv1.ClientStreamMessage_SignResponse{
-						SignResponse: &sshcastv1.SignResponse{
-							RequestId:       sr.GetRequestId(),
-							Approved:        true,
-							SignatureBlob:   bytes.Repeat([]byte{0xab}, 64),
-							HandledByNodeId: "chrome-wasm-node",
-						},
+						SignResponse: makeSignedE2EESignResponse(t, sr.GetRequestId(), wsGrant, wsPriv, 0xab),
 					},
 				})
 				return
@@ -517,24 +886,20 @@ func TestBrowserWasmWebSocketWorkstationAndWebHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetIdentities: %v", err)
 	}
-	if len(idResp.GetKeys()) != 1 || idResp.GetKeys()[0].GetComment() != "browser@chrome" {
-		t.Fatalf("expected 1 key from WASM workstation, got %+v", idResp.GetKeys())
+	if len(idResp.GetKeys()) != 0 {
+		t.Fatalf("expected nil plaintext Keys, got %+v", idResp.GetKeys())
+	}
+	if len(idResp.GetEncryptedKeySets()) != 1 || idResp.GetEncryptedKeySets()[0].GetNodeId() != "chrome-wasm-node" {
+		t.Fatalf("expected 1 encrypted key set from WASM workstation, got %+v", idResp.GetEncryptedKeySets())
 	}
 
 	signReq := &sshcastv1.SignRequest{
-		RequestId:       "req-browser-ws-1",
-		TimestampUnixMs: uint64(time.Now().UnixMilli()),
-		KeyBlob:         idResp.GetKeys()[0].GetKeyBlob(),
-		Data:            []byte("ssh-userauth-challenge-data"),
-		ProcessContext: &sshcastv1.ProcessContext{
-			Hostname: "bastion.infra.local",
-			Uid:      1000,
-			Pid:      4321,
-			Comm:     "ssh",
-			Cmdline:  "ssh prod",
-		},
-		RelayGrant: relayGrant,
-		Auth:       relayAuth,
+		RequestId:        "req-browser-ws-1",
+		TimestampUnixMs:  uint64(time.Now().UnixMilli()),
+		KeyTag:           idResp.GetEncryptedKeySets()[0].GetKeyTags()[0],
+		EncryptedPayload: testKemEnvelope(0xbc),
+		RelayGrant:       relayGrant,
+		Auth:             relayAuth,
 	}
 	if err := auth.SignSignRequest(signReq, relayPriv); err != nil {
 		t.Fatalf("SignSignRequest: %v", err)
@@ -544,21 +909,21 @@ func TestBrowserWasmWebSocketWorkstationAndWebHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Sign RPC failed: %v", err)
 	}
-	if !signResp.GetApproved() || signResp.GetHandledByNodeId() != "chrome-wasm-node" {
-		t.Fatalf("unexpected SignResponse: %+v", signResp)
+	if signResp.GetHandledByNodeId() != "chrome-wasm-node" {
+		t.Fatalf("unexpected SignResponse handled_by: %+v", signResp)
 	}
-	if len(signResp.GetSignatureBlob()) < 64 {
-		t.Fatalf("expected valid SSH signature blob, got %d bytes", len(signResp.GetSignatureBlob()))
+	if err := auth.VerifySignResponse(signResp, uint64(time.Now().Unix())); err != nil {
+		t.Fatalf("invalid SignResponse signature: %v", err)
 	}
 }
 
 func TestOperatorSignedUserCertAuthorization(t *testing.T) {
-	opPub, opPriv := keypair(0x91)
+	_, opPriv := keypair(0x91)
 	userPub, userPriv := keypair(0x92)
 	relayPub, relayPriv := keypair(0x93)
 
 	cfg := config.Default()
-	opTok, err := auth.FormatOperatorPubKeyToken(opPub)
+	opTok, err := auth.FormatOperatorPubKeyToken(opPriv.PublicKeyBytes())
 	if err != nil {
 		t.Fatalf("FormatOperatorPubKeyToken: %v", err)
 	}
@@ -606,8 +971,17 @@ func TestOperatorSignedUserCertAuthorization(t *testing.T) {
 	if err := auth.SignUserCert(cert, opPriv); err != nil {
 		t.Fatalf("SignUserCert: %v", err)
 	}
-	certGrant, _ := makeSignedGrantAndAuth(t, userPriv, relayPub, relayPriv, "relay-1", sshcastv1.NodeRole_NODE_ROLE_RELAY)
-	certGrant.UserCert = cert
+	certGrant := &sshcastv1.NodeGrant{
+		NodeId:          "relay-1",
+		Role:            sshcastv1.NodeRole_NODE_ROLE_RELAY,
+		NodePubkey:      relayPub,
+		IssuedAtUnixSec: nowSec - 60,
+		UserCert:        cert,
+		UserEncPubkey:   testUserEncPubkey(0xef),
+	}
+	if err := auth.SignNodeGrant(certGrant, userPriv); err != nil {
+		t.Fatalf("SignNodeGrant: %v", err)
+	}
 	certAuth := &sshcastv1.NodeAuth{
 		Grant:           certGrant,
 		TimestampUnixMs: uint64(time.Now().UnixMilli()),
@@ -673,7 +1047,7 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 	defer cancel()
 
 	// 1. Connect 2 workstations (1 gRPC + 1 WebSocket).
-	_, ws1Auth := makeSignedGrantAndAuth(t, userPriv, ws1Pub, ws1Priv, "ws-1", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	ws1Grant, ws1Auth := makeSignedGrantAndAuth(t, userPriv, ws1Pub, ws1Priv, "ws-1", sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 	ws1Stream, err := client.ConnectWorkstation(ctx)
 	if err != nil {
 		t.Fatalf("ConnectWorkstation ws-1: %v", err)
@@ -804,15 +1178,14 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 
 	// 7. Pending SignRequest cap (MaxPendingSignsPerUser = 1):
 	// Push status on ws1Reconnect so it handles SignRequest.
-	testKey := []byte("ssh-ed25519-limit-test-key")
+	testTag := testKeyTag(0xa0)
 	if err := ws1ReconnectStream.Send(&sshcastv1.ClientStreamMessage{
 		Payload: &sshcastv1.ClientStreamMessage_Status{
 			Status: &sshcastv1.WorkstationStatus{
 				LastInputEpochMs: uint64(time.Now().UnixMilli()),
 				ForceActive:      true,
-				Keys: []*sshcastv1.PublicKey{
-					{KeyBlob: testKey, KeyType: "ssh-ed25519", Comment: "limit@ws1"},
-				},
+				KeyTags:          [][]byte{testTag},
+				EncryptedKeys:    testSymmetricEnvelope(0xa0),
 			},
 		},
 	}); err != nil {
@@ -838,12 +1211,7 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 				<-releaseFirst
 				_ = ws1ReconnectStream.Send(&sshcastv1.ClientStreamMessage{
 					Payload: &sshcastv1.ClientStreamMessage_SignResponse{
-						SignResponse: &sshcastv1.SignResponse{
-							RequestId:       sr.GetRequestId(),
-							Approved:        true,
-							SignatureBlob:   []byte("sig-ok"),
-							HandledByNodeId: "ws-1",
-						},
+						SignResponse: makeSignedE2EESignResponse(t, sr.GetRequestId(), ws1Grant, ws1Priv, 0xa1),
 					},
 				})
 				return
@@ -853,13 +1221,12 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 
 	makeSignReq := func(reqID string) *sshcastv1.SignRequest {
 		req := &sshcastv1.SignRequest{
-			RequestId:       reqID,
-			TimestampUnixMs: uint64(time.Now().UnixMilli()),
-			KeyBlob:         testKey,
-			Data:            []byte("challenge-" + reqID),
-			ProcessContext:  &sshcastv1.ProcessContext{Hostname: "relay-1", Uid: 1000, Pid: 1, Comm: "ssh"},
-			RelayGrant:      r1Grant,
-			Auth:            r1Auth,
+			RequestId:        reqID,
+			TimestampUnixMs:  uint64(time.Now().UnixMilli()),
+			KeyTag:           testTag,
+			EncryptedPayload: testKemEnvelope(0xa2),
+			RelayGrant:       r1Grant,
+			Auth:             r1Auth,
 		}
 		if err := auth.SignSignRequest(req, r1Priv); err != nil {
 			t.Fatalf("SignSignRequest %s: %v", reqID, err)
@@ -895,8 +1262,8 @@ func TestCoordinatorSafetyLimitsGRPCAndWS(t *testing.T) {
 	if err := <-firstErrCh; err != nil {
 		t.Fatalf("first Sign RPC error: %v", err)
 	}
-	if resp := <-firstRespCh; !resp.GetApproved() {
-		t.Fatalf("expected first Sign RPC to be approved, got %+v", resp)
+	if resp := <-firstRespCh; resp.GetEncryptedPayload() == nil {
+		t.Fatalf("expected first Sign RPC to return encrypted payload, got %+v", resp)
 	}
 }
 
@@ -945,7 +1312,7 @@ func TestProtocolV2AllowlistAndLegacyEd25519Policy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Default AllowLegacyEd25519=true accepts both v2 hybrid and v1 Ed25519 keys.
+	// 1. Default AllowLegacyEd25519=true accepts both v2 hybrid and v1 Ed25519 keys when E2EE UserEncPubkey is present.
 	dualClient, stopDual := startServer(true)
 	_, v2Auth := makeSignedGrantAndAuth(t, v2UserPriv, v2RelayPub, v2RelayPriv, "relay-v2", sshcastv1.NodeRole_NODE_ROLE_RELAY)
 	if _, err := dualClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v2Auth}); err != nil {
@@ -953,7 +1320,7 @@ func TestProtocolV2AllowlistAndLegacyEd25519Policy(t *testing.T) {
 	}
 	_, v1Auth := makeSignedGrantAndAuth(t, v1UserPriv, v1RelayPub, v1RelayPriv, "relay-v1", sshcastv1.NodeRole_NODE_ROLE_RELAY)
 	if _, err := dualClient.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: v1Auth}); err != nil {
-		t.Fatalf("dual mode should allow v1 user: %v", err)
+		t.Fatalf("dual mode should allow v1 user with E2EE UserEncPubkey: %v", err)
 	}
 	stopDual()
 

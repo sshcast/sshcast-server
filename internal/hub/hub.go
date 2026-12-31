@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"log"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	sshcastv1 "stingr.net/go/sshcast-proto/gen/go/sshcast/v1"
+	"stingr.net/go/sshcast-proto/pkg/auth"
+	"google.golang.org/protobuf/proto"
 )
+
+const DefaultCachedKeysTTL = 24 * time.Hour
 
 var (
 	ErrNoWorkstationConnected = errors.New("no workstation connected for user")
@@ -50,17 +53,18 @@ type WorkstationSession struct {
 	LastInputEpochMs uint64
 	ForceActive      bool
 	ConnectedAt      time.Time
-	Keys             []*sshcastv1.PublicKey
+	KeyTags          [][]byte
+	EncryptedKeys    *sshcastv1.WorkstationEncryptedKeys
 	SendCh           chan *sshcastv1.ServerStreamMessage
 	DoneCh           chan struct{}
 }
 
-func (ws *WorkstationSession) HasKeyBlob(keyBlob []byte) bool {
-	if len(keyBlob) == 0 {
+func (ws *WorkstationSession) HasKeyTag(keyTag []byte) bool {
+	if len(keyTag) == 0 {
 		return false
 	}
-	for _, k := range ws.Keys {
-		if bytes.Equal(k.GetKeyBlob(), keyBlob) {
+	for _, tag := range ws.KeyTags {
+		if bytes.Equal(tag, keyTag) {
 			return true
 		}
 	}
@@ -139,12 +143,13 @@ type pendingSignRequest struct {
 }
 
 type UserHub struct {
-	mu           sync.Mutex
-	userID       string
-	cachedKeys   []*sshcastv1.PublicKey
-	workstations map[string]*WorkstationSession
-	relays       map[string]*RelaySession
-	pending      map[string]*pendingSignRequest
+	mu                     sync.Mutex
+	userID                 string
+	cachedEncryptedKeySets []*sshcastv1.WorkstationEncryptedKeys
+	cachedKeysExpiresAt    time.Time
+	workstations           map[string]*WorkstationSession
+	relays                 map[string]*RelaySession
+	pending                map[string]*pendingSignRequest
 }
 
 func newUserHub(userID string) *UserHub {
@@ -161,6 +166,7 @@ type Registry struct {
 	users               map[string]*UserHub
 	signAckTimeout      time.Duration
 	signResponseTimeout time.Duration
+	cachedKeysTTL       time.Duration
 	limits              Limits
 }
 
@@ -174,8 +180,58 @@ func NewRegistryWithLimits(signAckTimeout, signResponseTimeout time.Duration, li
 		users:               make(map[string]*UserHub),
 		signAckTimeout:      signAckTimeout,
 		signResponseTimeout: signResponseTimeout,
+		cachedKeysTTL:       DefaultCachedKeysTTL,
 		limits:              limits,
 	}
+}
+
+// SetCachedKeysTTL overrides how long cached encrypted key sets are retained after all
+// workstations for a user disconnect. Non-positive values reset it to DefaultCachedKeysTTL.
+func (r *Registry) SetCachedKeysTTL(ttl time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ttl <= 0 {
+		r.cachedKeysTTL = DefaultCachedKeysTTL
+		return
+	}
+	r.cachedKeysTTL = ttl
+}
+
+// PurgeExpiredCachedKeys clears cached encrypted key sets whose TTL has elapsed while no
+// workstations are connected, and removes empty user hubs from the registry.
+func (r *Registry) PurgeExpiredCachedKeys(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for uid, uh := range r.users {
+		uh.mu.Lock()
+		if len(uh.workstations) == 0 && !uh.cachedKeysExpiresAt.IsZero() && !now.Before(uh.cachedKeysExpiresAt) {
+			uh.cachedEncryptedKeySets = nil
+			uh.cachedKeysExpiresAt = time.Time{}
+		}
+		if len(uh.workstations) == 0 && len(uh.relays) == 0 && len(uh.pending) == 0 && len(uh.cachedEncryptedKeySets) == 0 {
+			delete(r.users, uid)
+		}
+		uh.mu.Unlock()
+	}
+}
+
+// StartSweeper periodically calls PurgeExpiredCachedKeys until ctx is cancelled.
+func (r *Registry) StartSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case t := <-ticker.C:
+				r.PurgeExpiredCachedKeys(t)
+			}
+		}
+	}()
 }
 
 func (r *Registry) getUserHub(userID string) *UserHub {
@@ -242,6 +298,7 @@ func (r *Registry) RegisterWorkstation(userID, nodeID string) (*WorkstationSessi
 		DoneCh:      make(chan struct{}),
 	}
 	uh.workstations[nodeID] = ws
+	uh.cachedKeysExpiresAt = time.Time{}
 	return ws, nil
 }
 
@@ -268,62 +325,81 @@ func (r *Registry) UnregisterWorkstation(ws *WorkstationSession) {
 			close(ws.DoneCh)
 		}
 		if len(uh.workstations) > 0 {
-			uh.rebuildCachedKeysLocked()
+			uh.cachedKeysExpiresAt = time.Time{}
+			uh.rebuildCachedEncryptedKeySetsLocked()
+		} else if len(uh.cachedEncryptedKeySets) > 0 {
+			ttl := r.cachedKeysTTL
+			if ttl <= 0 {
+				ttl = DefaultCachedKeysTTL
+			}
+			uh.cachedKeysExpiresAt = time.Now().Add(ttl)
 		}
-		if len(uh.workstations) == 0 && len(uh.relays) == 0 && len(uh.pending) == 0 && len(uh.cachedKeys) == 0 {
+		if len(uh.workstations) == 0 && len(uh.relays) == 0 && len(uh.pending) == 0 && len(uh.cachedEncryptedKeySets) == 0 {
 			delete(r.users, ws.UserID)
 		}
 	}
 }
 
-func (uh *UserHub) rebuildCachedKeysLocked() {
+func (uh *UserHub) rebuildCachedEncryptedKeySetsLocked() {
 	ordered := uh.sortedCandidatesLocked()
-	seen := make(map[string]struct{})
-	merged := make([]*sshcastv1.PublicKey, 0)
+	merged := make([]*sshcastv1.WorkstationEncryptedKeys, 0, len(ordered))
 	for _, ws := range ordered {
-		for _, k := range ws.Keys {
-			if k == nil || len(k.GetKeyBlob()) == 0 {
-				continue
-			}
-			blobKey := string(k.GetKeyBlob())
-			if _, dup := seen[blobKey]; dup {
-				continue
-			}
-			seen[blobKey] = struct{}{}
-			merged = append(merged, k)
+		if ws.EncryptedKeys != nil {
+			merged = append(merged, ws.EncryptedKeys)
 		}
 	}
-	uh.cachedKeys = merged
+	uh.cachedEncryptedKeySets = merged
 }
 
-func (uh *UserHub) anyWorkstationHasKeyLocked(keyBlob []byte) bool {
-	if len(keyBlob) == 0 {
+func (uh *UserHub) anyWorkstationHasKeyTagLocked(keyTag []byte) bool {
+	if len(keyTag) == 0 {
 		return false
 	}
 	for _, ws := range uh.workstations {
-		if ws.HasKeyBlob(keyBlob) {
+		if ws.HasKeyTag(keyTag) {
 			return true
 		}
 	}
 	return false
 }
 
-// UpdateWorkstationStatus updates presence metadata and cached public keys for a workstation.
+func validateWorkstationStatus(status *sshcastv1.WorkstationStatus) error {
+	if len(status.GetKeys()) > 0 {
+		return auth.ErrPlaintextProhibited
+	}
+	for _, tag := range status.GetKeyTags() {
+		if len(tag) != auth.KeyTagSize {
+			return auth.ErrInvalidKeyTag
+		}
+	}
+	if len(status.GetKeyTags()) > 0 || status.GetEncryptedKeys() != nil {
+		if err := auth.ValidateEncryptedEnvelope(status.GetEncryptedKeys(), false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UpdateWorkstationStatus validates and updates presence metadata, blinded key tags, and the
+// encrypted key envelope for a workstation. Rejects plaintext SSH keys and invalid envelopes.
 // If any pending SignRequests are waiting for human approval and this workstation just became newly active,
 // the SignRequest is also forwarded to this workstation.
-func (r *Registry) UpdateWorkstationStatus(ws *WorkstationSession, status *sshcastv1.WorkstationStatus) {
+func (r *Registry) UpdateWorkstationStatus(ws *WorkstationSession, status *sshcastv1.WorkstationStatus) error {
 	if ws == nil || status == nil {
-		return
+		return nil
+	}
+	if err := validateWorkstationStatus(status); err != nil {
+		return err
 	}
 	uh := r.getUserHub(ws.UserID)
 	if uh == nil {
-		return
+		return nil
 	}
 	uh.mu.Lock()
 	defer uh.mu.Unlock()
 
 	if cur, ok := uh.workstations[ws.NodeID]; !ok || cur != ws {
-		return
+		return nil
 	}
 
 	ws.LastInputEpochMs = status.GetLastInputEpochMs()
@@ -331,26 +407,38 @@ func (r *Registry) UpdateWorkstationStatus(ws *WorkstationSession, status *sshca
 	if status.GetOs() != "" {
 		ws.OS = status.GetOs()
 	}
-	// Update this workstation's keys and rebuild the deduplicated union across all connected workstations
-	// (ordered by workstation activity so the most active workstation's keys are offered first).
-	if status.Keys != nil {
-		cloned := make([]*sshcastv1.PublicKey, len(status.Keys))
-		copy(cloned, status.Keys)
-		ws.Keys = cloned
+	// Update this workstation's blinded key tags and encrypted key set, then rebuild the
+	// activity-ordered slice across all connected workstations.
+	if status.GetEncryptedKeys() != nil {
+		clonedTags := make([][]byte, len(status.GetKeyTags()))
+		for i, tag := range status.GetKeyTags() {
+			tCopy := make([]byte, len(tag))
+			copy(tCopy, tag)
+			clonedTags[i] = tCopy
+		}
+		ws.KeyTags = clonedTags
+		ws.EncryptedKeys = &sshcastv1.WorkstationEncryptedKeys{
+			NodeId:          ws.NodeID,
+			EncryptedKeys:   proto.Clone(status.GetEncryptedKeys()).(*sshcastv1.EncryptedEnvelope),
+			KeyTags:         clonedTags,
+			UpdatedAtUnixMs: status.GetKeysUpdatedAtUnixMs(),
+		}
 	} else {
-		ws.Keys = nil
+		ws.KeyTags = nil
+		ws.EncryptedKeys = nil
 	}
-	uh.rebuildCachedKeysLocked()
+	uh.cachedKeysExpiresAt = time.Time{}
+	uh.rebuildCachedEncryptedKeySetsLocked()
 
 	// Dynamic promotion: if a SignRequest is currently waiting for human action on another workstation,
 	// and this workstation reports ForceActive or a strictly newer LastInputEpochMs, also prompt this workstation
-	// (provided it actually holds the requested key, or no connected workstation advertised that key).
+	// (provided it actually holds the requested blinded key tag, or no connected workstation advertised that tag).
 	for _, p := range uh.pending {
 		if _, alreadyPrompted := p.promptedNodes[ws.NodeID]; alreadyPrompted {
 			continue
 		}
-		reqKey := p.req.GetKeyBlob()
-		if !ws.HasKeyBlob(reqKey) && uh.anyWorkstationHasKeyLocked(reqKey) {
+		reqTag := p.req.GetKeyTag()
+		if !ws.HasKeyTag(reqTag) && uh.anyWorkstationHasKeyTagLocked(reqTag) {
 			continue
 		}
 		if ws.ForceActive || (ws.LastInputEpochMs > 0 && ws.LastInputEpochMs > p.highestInputSeen) {
@@ -366,23 +454,43 @@ func (r *Registry) UpdateWorkstationStatus(ws *WorkstationSession, status *sshca
 			}
 		}
 	}
+	return nil
 }
 
-// GetIdentities returns the union of public keys across all connected workstations for userID
-// (ordered by workstation activity), or the last known cached keys if no workstations are connected.
-func (r *Registry) GetIdentities(userID string) []*sshcastv1.PublicKey {
-	uh := r.getUserHub(userID)
-	if uh == nil {
+// GetEncryptedIdentities returns the encrypted key sets across all connected workstations for
+// userID (ordered by workstation activity), or the last known cached sets until cachedKeysTTL
+// expires after all workstations disconnect.
+func (r *Registry) GetEncryptedIdentities(userID string) []*sshcastv1.WorkstationEncryptedKeys {
+	r.mu.Lock()
+	uh, ok := r.users[userID]
+	if !ok {
+		r.mu.Unlock()
 		return nil
 	}
 	uh.mu.Lock()
-	defer uh.mu.Unlock()
 
 	if len(uh.workstations) > 0 {
-		uh.rebuildCachedKeysLocked()
+		uh.cachedKeysExpiresAt = time.Time{}
+	} else if !uh.cachedKeysExpiresAt.IsZero() && !time.Now().Before(uh.cachedKeysExpiresAt) {
+		uh.cachedEncryptedKeySets = nil
+		uh.cachedKeysExpiresAt = time.Time{}
+		if len(uh.relays) == 0 && len(uh.pending) == 0 {
+			delete(r.users, userID)
+		}
+		uh.mu.Unlock()
+		r.mu.Unlock()
+		return nil
 	}
-	out := make([]*sshcastv1.PublicKey, len(uh.cachedKeys))
-	copy(out, uh.cachedKeys)
+	r.mu.Unlock()
+	defer uh.mu.Unlock()
+
+	if len(uh.cachedEncryptedKeySets) == 0 {
+		return nil
+	}
+	out := make([]*sshcastv1.WorkstationEncryptedKeys, len(uh.cachedEncryptedKeySets))
+	for i, set := range uh.cachedEncryptedKeySets {
+		out[i] = proto.Clone(set).(*sshcastv1.WorkstationEncryptedKeys)
+	}
 	return out
 }
 
@@ -449,15 +557,15 @@ func (uh *UserHub) sortedCandidatesLocked() []*WorkstationSession {
 	return candidates
 }
 
-func (uh *UserHub) sortedCandidatesForKeyLocked(keyBlob []byte) []*WorkstationSession {
+func (uh *UserHub) sortedCandidatesForKeyTagLocked(keyTag []byte) []*WorkstationSession {
 	all := uh.sortedCandidatesLocked()
-	if len(all) <= 1 || len(keyBlob) == 0 {
+	if len(all) <= 1 || len(keyTag) == 0 {
 		return all
 	}
 	matching := make([]*WorkstationSession, 0, len(all))
 	others := make([]*WorkstationSession, 0, len(all))
 	for _, ws := range all {
-		if ws.HasKeyBlob(keyBlob) {
+		if ws.HasKeyTag(keyTag) {
 			matching = append(matching, ws)
 		} else {
 			others = append(others, ws)
@@ -470,7 +578,7 @@ func (uh *UserHub) sortedCandidatesForKeyLocked(keyBlob []byte) []*WorkstationSe
 }
 
 // RouteSignRequest routes a SignRequest to the user's most recently active workstation that holds
-// req.KeyBlob using the two-phase 1.5s SignAck receipt + 60s SignResponse approval protocol.
+// req.KeyTag using the two-phase 1.5s SignAck receipt + 60s SignResponse approval protocol.
 func (r *Registry) RouteSignRequest(ctx context.Context, userID string, req *sshcastv1.SignRequest) (*sshcastv1.SignResponse, error) {
 	uh := r.getUserHub(userID)
 	if uh == nil {
@@ -478,7 +586,7 @@ func (r *Registry) RouteSignRequest(ctx context.Context, userID string, req *ssh
 	}
 
 	uh.mu.Lock()
-	candidates := uh.sortedCandidatesForKeyLocked(req.GetKeyBlob())
+	candidates := uh.sortedCandidatesForKeyTagLocked(req.GetKeyTag())
 	if len(candidates) == 0 {
 		uh.mu.Unlock()
 		return nil, ErrNoWorkstationConnected
@@ -603,14 +711,14 @@ func (r *Registry) RouteSignRequest(ctx context.Context, userID string, req *ssh
 			return nil, ErrSignApprovalTimedOut
 		case <-cascadeTimer.C:
 			uh.mu.Lock()
-			reqKey := req.GetKeyBlob()
-			anyHasKey := uh.anyWorkstationHasKeyLocked(reqKey)
+			reqTag := req.GetKeyTag()
+			anyHasKey := uh.anyWorkstationHasKeyTagLocked(reqTag)
 			promptedNext := false
-			for _, ws := range uh.sortedCandidatesForKeyLocked(reqKey) {
+			for _, ws := range uh.sortedCandidatesForKeyTagLocked(reqTag) {
 				if _, already := p.promptedNodes[ws.NodeID]; already {
 					continue
 				}
-				if anyHasKey && !ws.HasKeyBlob(reqKey) {
+				if anyHasKey && !ws.HasKeyTag(reqTag) {
 					continue
 				}
 				if ws.TrySend(&sshcastv1.ServerStreamMessage{
@@ -688,7 +796,11 @@ func (r *Registry) UnregisterRelay(rs *RelaySession) {
 			close(rs.DoneCh)
 		}
 		uh.broadcastZellijHostListLocked()
-		if len(uh.workstations) == 0 && len(uh.relays) == 0 && len(uh.pending) == 0 && len(uh.cachedKeys) == 0 {
+		if len(uh.workstations) == 0 && !uh.cachedKeysExpiresAt.IsZero() && !time.Now().Before(uh.cachedKeysExpiresAt) {
+			uh.cachedEncryptedKeySets = nil
+			uh.cachedKeysExpiresAt = time.Time{}
+		}
+		if len(uh.workstations) == 0 && len(uh.relays) == 0 && len(uh.pending) == 0 && len(uh.cachedEncryptedKeySets) == 0 {
 			delete(r.users, rs.UserID)
 		}
 	}
@@ -697,8 +809,8 @@ func (r *Registry) UnregisterRelay(rs *RelaySession) {
 func (uh *UserHub) buildZellijHostListLocked() *sshcastv1.ZellijHostList {
 	hosts := make([]*sshcastv1.RelayZellijStatus, 0, len(uh.relays))
 	for _, rs := range uh.relays {
-		if rs.Status != nil && rs.Status.GetZellijEnabled() {
-			hosts = append(hosts, rs.Status)
+		if rs.Status != nil && rs.Status.GetEncryptedStatus() != nil {
+			hosts = append(hosts, proto.Clone(rs.Status).(*sshcastv1.RelayZellijStatus))
 		}
 	}
 	sort.Slice(hosts, func(i, j int) bool {
@@ -719,9 +831,13 @@ func (uh *UserHub) broadcastZellijHostListLocked() {
 	}
 }
 
-// UpdateRelayZellijStatus updates the Zellij session discovery status for a connected relay and notifies workstations.
+// UpdateRelayZellijStatus updates the E2EE Zellij session discovery status for a connected relay
+// and notifies workstations. Plaintext status fields are rejected.
 func (r *Registry) UpdateRelayZellijStatus(rs *RelaySession, status *sshcastv1.RelayZellijStatus) {
 	if rs == nil || status == nil {
+		return
+	}
+	if len(status.GetSessions()) > 0 || status.GetZellijEnabled() || status.GetEncryptedStatus() == nil {
 		return
 	}
 	uh := r.getUserHub(rs.UserID)
@@ -735,14 +851,11 @@ func (r *Registry) UpdateRelayZellijStatus(rs *RelaySession, status *sshcastv1.R
 		return
 	}
 
-	clonedSessions := make([]*sshcastv1.ZellijSessionInfo, len(status.GetSessions()))
-	copy(clonedSessions, status.GetSessions())
-	rs.Status = &sshcastv1.RelayZellijStatus{
-		NodeId:          rs.NodeID,
-		ZellijEnabled:   status.GetZellijEnabled(),
-		Sessions:        clonedSessions,
-		UpdatedAtUnixMs: status.GetUpdatedAtUnixMs(),
-	}
+	cloned := proto.Clone(status).(*sshcastv1.RelayZellijStatus)
+	cloned.NodeId = rs.NodeID
+	cloned.ZellijEnabled = false
+	cloned.Sessions = nil
+	rs.Status = cloned
 	uh.broadcastZellijHostListLocked()
 }
 
@@ -779,36 +892,14 @@ func (r *Registry) SendZellijHostsToWorkstation(ws *WorkstationSession, askRelay
 	}
 }
 
-func shortHostLabel(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if idx := strings.IndexByte(s, '.'); idx > 0 {
-		return s[:idx]
-	}
-	return s
-}
-
-func (uh *UserHub) findRelayLocked(target string) *RelaySession {
-	if rs, ok := uh.relays[target]; ok {
-		return rs
-	}
-	targetLower := strings.ToLower(strings.TrimSpace(target))
-	for _, rs := range uh.relays {
-		if strings.EqualFold(rs.NodeID, targetLower) {
-			return rs
-		}
-	}
-	targetShort := shortHostLabel(targetLower)
-	for _, rs := range uh.relays {
-		if shortHostLabel(rs.NodeID) == targetShort {
-			return rs
-		}
-	}
-	return nil
-}
-
 // RouteZellijFrameFromClient routes a ZellijTunnelFrame from a workstation to the target relay.
+// It matches relay_node_id verbatim and never mutates RelayNodeId or ClientNodeId so signed
+// frame transcripts remain intact.
 func (r *Registry) RouteZellijFrameFromClient(userID, clientNodeID string, frame *sshcastv1.ZellijTunnelFrame) {
 	if frame == nil {
+		return
+	}
+	if frame.GetClientNodeId() != "" && frame.GetClientNodeId() != clientNodeID {
 		return
 	}
 	uh := r.getUserHub(userID)
@@ -816,9 +907,8 @@ func (r *Registry) RouteZellijFrameFromClient(userID, clientNodeID string, frame
 		return
 	}
 	uh.mu.Lock()
-	frame.ClientNodeId = clientNodeID
-	rs := uh.findRelayLocked(frame.GetRelayNodeId())
-	if rs == nil {
+	rs, ok := uh.relays[frame.GetRelayNodeId()]
+	if !ok {
 		ws := uh.workstations[clientNodeID]
 		uh.mu.Unlock()
 		if frame.GetFrameType() == sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN && ws != nil {
@@ -836,8 +926,6 @@ func (r *Registry) RouteZellijFrameFromClient(userID, clientNodeID string, frame
 		}
 		return
 	}
-
-	frame.RelayNodeId = rs.NodeID
 	uh.mu.Unlock()
 	rs.SendReliable(&sshcastv1.ServerToRelayMessage{
 		Payload: &sshcastv1.ServerToRelayMessage_ZellijFrame{
@@ -847,8 +935,13 @@ func (r *Registry) RouteZellijFrameFromClient(userID, clientNodeID string, frame
 }
 
 // RouteZellijFrameFromRelay routes a ZellijTunnelFrame from a relay to the target workstation.
+// It matches client_node_id verbatim and never mutates RelayNodeId or ClientNodeId so signed
+// frame transcripts remain intact.
 func (r *Registry) RouteZellijFrameFromRelay(userID, relayNodeID string, frame *sshcastv1.ZellijTunnelFrame) {
 	if frame == nil {
+		return
+	}
+	if frame.GetRelayNodeId() != "" && frame.GetRelayNodeId() != relayNodeID {
 		return
 	}
 	uh := r.getUserHub(userID)
@@ -856,7 +949,6 @@ func (r *Registry) RouteZellijFrameFromRelay(userID, relayNodeID string, frame *
 		return
 	}
 	uh.mu.Lock()
-	frame.RelayNodeId = relayNodeID
 	ws, ok := uh.workstations[frame.GetClientNodeId()]
 	uh.mu.Unlock()
 	if !ok {

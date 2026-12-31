@@ -35,6 +35,9 @@ func (s *SshcastServer) verifyCaller(nodeAuth *sshcastv1.NodeAuth, role sshcastv
 		return "", "", nil, status.Errorf(codes.Unauthenticated, "authentication failed: %v", err)
 	}
 	grant := nodeAuth.GetGrant()
+	if err := auth.ValidateUserEncPubkey(grant.GetUserEncPubkey()); err != nil {
+		return "", "", nil, status.Error(codes.PermissionDenied, "upgrade client/relay to v0.3.0 (E2EE required)")
+	}
 	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(grant.GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(grant.GetNodePubkey())) {
 		return "", "", nil, status.Error(codes.PermissionDenied, "legacy Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys or enable allow_legacy_ed25519")
 	}
@@ -53,9 +56,9 @@ func (s *SshcastServer) GetIdentities(ctx context.Context, req *sshcastv1.GetIde
 	if err != nil {
 		return nil, err
 	}
-	keys := s.registry.GetIdentities(userID)
-	log.Printf("[grpc] GetIdentities from relay=%s user=%s -> %d key(s)", nodeID, userID, len(keys))
-	return &sshcastv1.GetIdentitiesResponse{Keys: keys}, nil
+	sets := s.registry.GetEncryptedIdentities(userID)
+	log.Printf("[grpc] GetIdentities from relay=%s user=%s -> %d encrypted key set(s)", nodeID, userID, len(sets))
+	return &sshcastv1.GetIdentitiesResponse{EncryptedKeySets: sets}, nil
 }
 
 func (s *SshcastServer) Sign(ctx context.Context, req *sshcastv1.SignRequest) (*sshcastv1.SignResponse, error) {
@@ -68,8 +71,8 @@ func (s *SshcastServer) Sign(ctx context.Context, req *sshcastv1.SignRequest) (*
 	}
 
 	nowSec := uint64(time.Now().Unix())
-	if err := auth.VerifySignRequest(req, nowSec); err != nil {
-		return nil, status.Errorf(codes.PermissionDenied, "invalid end-to-end sign request signature: %v", err)
+	if err := auth.VerifySignRequestE2EE(req, nowSec); err != nil {
+		return nil, status.Errorf(codes.PermissionDenied, "invalid E2EE sign request: %v", err)
 	}
 
 	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(req.GetRelayGrant().GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(req.GetRelayGrant().GetNodePubkey())) {
@@ -93,7 +96,7 @@ func (s *SshcastServer) Sign(ctx context.Context, req *sshcastv1.SignRequest) (*
 			ErrorMessage: err.Error(),
 		}, nil
 	}
-	log.Printf("[grpc] Sign request=%s completed in %dms (approved=%v, handled_by=%s)", req.GetRequestId(), time.Since(tStart).Milliseconds(), resp.GetApproved(), resp.GetHandledByNodeId())
+	log.Printf("[grpc] Sign request=%s completed in %dms (handled_by=%s)", req.GetRequestId(), time.Since(tStart).Milliseconds(), resp.GetHandledByNodeId())
 	return resp, nil
 }
 
@@ -107,6 +110,42 @@ func (s *SshcastServer) ConnectWorkstation(stream grpc.BidiStreamingServer[sshca
 	return s.serveWorkstationStream(stream, "grpc")
 }
 
+func verifyZellijFrame(frame *sshcastv1.ZellijTunnelFrame, expectedRole sshcastv1.NodeRole, expectedNodeID string, userPubkey []byte, nowSec uint64) error {
+	if frame == nil {
+		return auth.ErrNilZellijFrame
+	}
+	switch frame.GetFrameType() {
+	case sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_OPEN_ACK,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_P2P_OFFER,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_P2P_ANSWER:
+		if err := auth.VerifyZellijTunnelFrame(frame, expectedRole, userPubkey, nowSec); err != nil {
+			return err
+		}
+		if err := auth.ValidateUserEncPubkey(frame.GetSenderGrant().GetUserEncPubkey()); err != nil {
+			return err
+		}
+		if frame.GetSenderGrant().GetNodeId() != expectedNodeID {
+			return auth.ErrHostnameMismatch
+		}
+		return nil
+	case sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_DATA,
+		sshcastv1.ZellijFrameType_ZELLIJ_FRAME_TYPE_CLOSE:
+		if len(frame.GetPayload()) < auth.AEADTagSize {
+			return auth.ErrInvalidEncryptedEnv
+		}
+		if expectedRole == sshcastv1.NodeRole_NODE_ROLE_CLIENT && frame.GetClientNodeId() != "" && frame.GetClientNodeId() != expectedNodeID {
+			return auth.ErrHostnameMismatch
+		}
+		if expectedRole == sshcastv1.NodeRole_NODE_ROLE_RELAY && frame.GetRelayNodeId() != "" && frame.GetRelayNodeId() != expectedNodeID {
+			return auth.ErrHostnameMismatch
+		}
+		return nil
+	default:
+		return auth.ErrNilZellijFrame
+	}
+}
+
 func (s *SshcastServer) serveWorkstationStream(stream workstationStream, transportLabel string) error {
 	firstMsg, err := stream.Recv()
 	if err != nil {
@@ -117,7 +156,7 @@ func (s *SshcastServer) serveWorkstationStream(stream workstationStream, transpo
 		return status.Error(codes.Unauthenticated, "first message on ConnectWorkstation stream must be auth_handshake")
 	}
 
-	userID, nodeID, _, err := s.verifyCaller(handshake, sshcastv1.NodeRole_NODE_ROLE_CLIENT)
+	userID, nodeID, userPubkey, err := s.verifyCaller(handshake, sshcastv1.NodeRole_NODE_ROLE_CLIENT)
 	if err != nil {
 		return err
 	}
@@ -196,14 +235,31 @@ func (s *SshcastServer) serveWorkstationStream(stream workstationStream, transpo
 
 		switch p := msg.GetPayload().(type) {
 		case *sshcastv1.ClientStreamMessage_Status:
-			s.registry.UpdateWorkstationStatus(ws, p.Status)
+			if err := s.registry.UpdateWorkstationStatus(ws, p.Status); err != nil {
+				log.Printf("[%s] Rejecting invalid WorkstationStatus from node=%s user=%s: %v", transportLabel, nodeID, userID, err)
+				return status.Errorf(codes.InvalidArgument, "invalid workstation status: %v", err)
+			}
 		case *sshcastv1.ClientStreamMessage_SignAck:
 			s.registry.HandleSignAck(userID, nodeID, p.SignAck)
 		case *sshcastv1.ClientStreamMessage_SignResponse:
+			nowSec := uint64(time.Now().Unix())
+			if err := auth.VerifySignResponse(p.SignResponse, nowSec); err != nil {
+				log.Printf("[%s] Dropping invalid SignResponse from node=%s user=%s request=%s: %v", transportLabel, nodeID, userID, p.SignResponse.GetRequestId(), err)
+				continue
+			}
+			if !bytes.Equal(p.SignResponse.GetClientGrant().GetUserPubkey(), userPubkey) || p.SignResponse.GetClientGrant().GetNodeId() != nodeID {
+				log.Printf("[%s] Dropping SignResponse with mismatched grant identity from node=%s user=%s request=%s", transportLabel, nodeID, userID, p.SignResponse.GetRequestId())
+				continue
+			}
 			s.registry.HandleSignResponse(userID, nodeID, p.SignResponse)
 		case *sshcastv1.ClientStreamMessage_RequestZellijHosts:
 			s.registry.SendZellijHostsToWorkstation(ws, p.RequestZellijHosts)
 		case *sshcastv1.ClientStreamMessage_ZellijFrame:
+			nowSec := uint64(time.Now().Unix())
+			if err := verifyZellijFrame(p.ZellijFrame, sshcastv1.NodeRole_NODE_ROLE_CLIENT, nodeID, userPubkey, nowSec); err != nil {
+				log.Printf("[%s] Dropping invalid ZellijTunnelFrame from client=%s user=%s: %v", transportLabel, nodeID, userID, err)
+				continue
+			}
 			s.registry.RouteZellijFrameFromClient(userID, nodeID, p.ZellijFrame)
 		}
 	}
@@ -219,7 +275,7 @@ func (s *SshcastServer) ConnectRelay(stream grpc.BidiStreamingServer[sshcastv1.R
 		return status.Error(codes.Unauthenticated, "first message on ConnectRelay stream must be auth_handshake")
 	}
 
-	userID, nodeID, _, err := s.verifyCaller(handshake, sshcastv1.NodeRole_NODE_ROLE_RELAY)
+	userID, nodeID, userPubkey, err := s.verifyCaller(handshake, sshcastv1.NodeRole_NODE_ROLE_RELAY)
 	if err != nil {
 		return err
 	}
@@ -294,8 +350,22 @@ func (s *SshcastServer) ConnectRelay(stream grpc.BidiStreamingServer[sshcastv1.R
 
 		switch p := msg.GetPayload().(type) {
 		case *sshcastv1.RelayStreamMessage_ZellijStatus:
+			nowSec := uint64(time.Now().Unix())
+			if err := auth.VerifyRelayZellijStatus(p.ZellijStatus, nowSec); err != nil {
+				log.Printf("[grpc] Dropping invalid RelayZellijStatus from relay=%s user=%s: %v", nodeID, userID, err)
+				continue
+			}
+			if !bytes.Equal(p.ZellijStatus.GetRelayGrant().GetUserPubkey(), userPubkey) || p.ZellijStatus.GetNodeId() != nodeID {
+				log.Printf("[grpc] Dropping RelayZellijStatus with mismatched grant identity from relay=%s user=%s", nodeID, userID)
+				continue
+			}
 			s.registry.UpdateRelayZellijStatus(rs, p.ZellijStatus)
 		case *sshcastv1.RelayStreamMessage_ZellijFrame:
+			nowSec := uint64(time.Now().Unix())
+			if err := verifyZellijFrame(p.ZellijFrame, sshcastv1.NodeRole_NODE_ROLE_RELAY, nodeID, userPubkey, nowSec); err != nil {
+				log.Printf("[grpc] Dropping invalid ZellijTunnelFrame from relay=%s user=%s: %v", nodeID, userID, err)
+				continue
+			}
 			s.registry.RouteZellijFrameFromRelay(userID, nodeID, p.ZellijFrame)
 		}
 	}
