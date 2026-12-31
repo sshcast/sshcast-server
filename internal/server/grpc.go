@@ -36,7 +36,7 @@ func (s *SshcastServer) verifyCaller(nodeAuth *sshcastv1.NodeAuth, role sshcastv
 	}
 	grant := nodeAuth.GetGrant()
 	if err := auth.ValidateUserEncPubkey(grant.GetUserEncPubkey()); err != nil {
-		return "", "", nil, status.Error(codes.PermissionDenied, "upgrade client/relay to v0.3.0 (E2EE required)")
+		return "", "", nil, status.Error(codes.PermissionDenied, "client/relay grant missing v0.3.0 E2EE key; upgrade to v0.3.1+ (auto-migrates with user_key.toml) or re-enroll with a v0.3.0+ bundle")
 	}
 	if !s.cfg.AllowLegacyEd25519 && (auth.IsLegacyEd25519Pubkey(grant.GetUserPubkey()) || auth.IsLegacyEd25519Pubkey(grant.GetNodePubkey())) {
 		return "", "", nil, status.Error(codes.PermissionDenied, "legacy Ed25519 keys are disabled; upgrade to Protocol v2 hybrid keys or enable allow_legacy_ed25519")

@@ -491,7 +491,7 @@ func TestStrictE2EERejections(t *testing.T) {
 	// 1. Non-E2EE grant rejected in verifyCaller with upgrade message.
 	_, nonE2EEAuth := makeSignedGrantAndAuthWithEnc(t, userPriv, relayPub, relayPriv, "old-relay", sshcastv1.NodeRole_NODE_ROLE_RELAY, nil)
 	_, err = client.GetIdentities(ctx, &sshcastv1.GetIdentitiesRequest{Auth: nonE2EEAuth})
-	if status.Code(err) != codes.PermissionDenied || !strings.Contains(status.Convert(err).Message(), "upgrade client/relay to v0.3.0 (E2EE required)") {
+	if status.Code(err) != codes.PermissionDenied || !strings.Contains(status.Convert(err).Message(), "client/relay grant missing v0.3.0 E2EE key") {
 		t.Fatalf("expected PermissionDenied upgrade error for non-E2EE grant, got %v", err)
 	}
 

@@ -1255,6 +1255,9 @@
           currentBundleInfo = null;
           wantConnected = false;
         }
+        if (imp.bundle_upgraded) {
+          migratedLegacy = true;
+        }
 
         const now = Date.now();
         const savedPolicies = st.policies || {};
@@ -1303,7 +1306,7 @@
       await persistSnapshotNow();
       vaultStore.clearLegacyKeys();
       updateStorageStatusUI();
-      logEvent("ok", "Migrated legacy saved bundle into encrypted browser vault.");
+      logEvent("ok", "Migrated saved workstation bundle into encrypted v0.3.0 E2EE browser vault.");
     }
     return { shouldConnect };
   }
@@ -2653,6 +2656,12 @@
     $("root-key-status").textContent = `Loaded root key for ${res.user_id} (${persistedNote}).`;
     $("root-key-status").className = "status-text text-ok";
     logEvent("ok", `Imported root key for ${res.user_id}`);
+    if (res.bundle_upgraded) {
+      const idStatus = wasmEngine.call({ op: "get_identity_status" });
+      if (idStatus.ok && idStatus.has_bundle) {
+        logEvent("ok", "Automatically upgraded saved workstation grant to v0.3.0 E2EE.");
+      }
+    }
     schedulePersistState(true);
     updateIdentityUI();
   }

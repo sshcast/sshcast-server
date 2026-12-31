@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sshcast-server
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Stateless Active-Active Coordinator Server for Sshcast Roaming SSH Agent
 License:        MIT OR Apache-2.0
