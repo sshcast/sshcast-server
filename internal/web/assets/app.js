@@ -1051,6 +1051,8 @@
       },
       preferences: {
         forceActive: $("force-active-chk").checked,
+        reportPresence: $("report-presence-chk").checked,
+        enablePairingPoll: $("enable-pairing-poll-chk").checked,
         soundAlert: $("sound-alert-chk").checked,
         genKeyComment: $("gen-key-comment-input").value.trim(),
         manualDetailsOpen: Boolean($("manual-bundle-details").open),
@@ -1170,6 +1172,12 @@
         const prefs = st.preferences || {};
         if (typeof prefs.forceActive === "boolean") {
           $("force-active-chk").checked = prefs.forceActive;
+        }
+        if (typeof prefs.reportPresence === "boolean") {
+          $("report-presence-chk").checked = prefs.reportPresence;
+        }
+        if (typeof prefs.enablePairingPoll === "boolean") {
+          $("enable-pairing-poll-chk").checked = prefs.enablePairingPoll;
         }
         if (typeof prefs.soundAlert === "boolean") {
           $("sound-alert-chk").checked = prefs.soundAlert;
@@ -1579,6 +1587,15 @@
     const showSignOut = Boolean(hasBundle || hasRk || hasKeys);
     if (signOutRow) signOutRow.classList.toggle("hidden", !showSignOut);
     signOutBtn.classList.toggle("hidden", !showSignOut);
+    const deleteAccountBtn = $("btn-delete-account");
+    if (deleteAccountBtn) {
+      const showDelete = Boolean(hasRk && hasBundle);
+      deleteAccountBtn.classList.toggle("hidden", !showDelete);
+      deleteAccountBtn.disabled = !showDelete || !opUrl;
+      deleteAccountBtn.title = !opUrl
+        ? "Configure an Operator URL to delete your account."
+        : "Permanently delete your account on the Operator and wipe local browser data.";
+    }
     updateQuickConnButtons();
     applySectionDefaults();
 
@@ -2223,8 +2240,14 @@
   }
 
   function syncPairingApproverListener(idStatus, opUrl) {
+    const pollingEnabled = $("enable-pairing-poll-chk").checked;
     const canListen = Boolean(
-      wasmEngine && idStatus && idStatus.has_user_root_key && idStatus.has_bundle && opUrl
+      pollingEnabled &&
+        wasmEngine &&
+        idStatus &&
+        idStatus.has_user_root_key &&
+        idStatus.has_bundle &&
+        opUrl
     );
     const desiredKey = canListen
       ? `${idStatus.user_pubkey_token}|${idStatus.node_id}|${opUrl}`
@@ -2646,6 +2669,69 @@
     $("dialog-export-root-key").showModal();
   }
 
+  async function deleteAccountOnOperator() {
+    const statusEl = $("delete-dialog-status");
+    const submitBtn = $("btn-confirm-delete-account");
+    const confirmText = $("delete-confirm-input").value.trim();
+    if (confirmText !== "DELETE") {
+      statusEl.textContent = "Type DELETE in all caps to confirm permanent account deletion.";
+      statusEl.className = "status-text text-err";
+      return;
+    }
+    const opUrl = currentOperatorUrl();
+    if (!opUrl) {
+      statusEl.textContent = "No Operator URL configured. Use CLI or email privacy@sshcast.net.";
+      statusEl.className = "status-text text-err";
+      return;
+    }
+    if (!wasmEngine) {
+      statusEl.textContent = "WASM engine is not ready yet.";
+      statusEl.className = "status-text text-err";
+      return;
+    }
+    submitBtn.disabled = true;
+    statusEl.textContent = "Building signed account deletion request...";
+    statusEl.className = "status-text";
+    try {
+      const reqRes = wasmEngine.call({
+        op: "build_delete_account_request",
+        timestamp_unix_ms: Date.now(),
+        node_nonce_b64: randomBytesB64(16),
+        delete_nonce_b64: randomBytesB64(16),
+      });
+      if (!reqRes.ok) {
+        statusEl.textContent = reqRes.error || "Failed to sign account deletion request.";
+        statusEl.className = "status-text text-err";
+        return;
+      }
+      const resp = await postOperatorJson(opUrl, "/api/v1/account/delete", {
+        node_auth_proto_b64: reqRes.node_auth_proto_b64,
+        timestamp_unix_ms: reqRes.timestamp_unix_ms,
+        nonce_b64: reqRes.nonce_b64,
+        user_signature_b64: reqRes.user_signature_b64,
+      });
+      if (!resp.ok || !resp.data.ok) {
+        const msg =
+          resp.data.error ||
+          `HTTP ${resp.status}. For suspended accounts or help, email privacy@sshcast.net.`;
+        statusEl.textContent = msg;
+        statusEl.className = "status-text text-err";
+        return;
+      }
+      $("delete-confirm-input").value = "";
+      statusEl.textContent = "";
+      statusEl.className = "status-text";
+      $("dialog-delete-account").close();
+      await signOutAndClearMemory();
+      logEvent("info", "Account permanently deleted on Operator and local browser data wiped.");
+    } catch (err) {
+      statusEl.textContent = `${err.message || err}. For suspended accounts or help, email privacy@sshcast.net.`;
+      statusEl.className = "status-text text-err";
+    } finally {
+      submitBtn.disabled = false;
+    }
+  }
+
   async function signOutAndClearMemory(opts) {
     const fromOtherTab = Boolean(opts && opts.fromOtherTab);
     if (persistDebounceTimer) {
@@ -2766,11 +2852,15 @@
   function sendStatusFrame() {
     if (!wasmEngine || !ws || ws.readyState !== WebSocket.OPEN) return;
     const forceActive = $("force-active-chk").checked;
+    const reportPresence = $("report-presence-chk").checked;
     const res = wasmEngine.call({
       op: "build_status_frame",
       last_input_epoch_ms: lastInputEpochMs,
+      now_unix_ms: Date.now(),
       force_active: forceActive,
+      report_presence: reportPresence,
       os: "browser-wasm",
+      nonce_b64: randomBytesB64(12),
     });
     if (res.ok && res.frame_b64) {
       sendFrameB64(res.frame_b64);
@@ -3653,6 +3743,9 @@
       op: "decide_sign_request",
       request_id: requestId,
       approved: Boolean(approved),
+      eph_p384_seed_b64: randomBytesB64(48),
+      mlkem_m_b64: randomBytesB64(32),
+      nonce_b64: randomBytesB64(12),
     });
     if (res.frame_b64) {
       sendFrameB64(res.frame_b64);
@@ -4125,6 +4218,22 @@
       signOutAndClearMemory();
     });
 
+    $("btn-delete-account").addEventListener("click", () => {
+      $("delete-confirm-input").value = "";
+      $("delete-dialog-status").textContent = "";
+      $("dialog-delete-account").showModal();
+      $("delete-confirm-input").focus();
+    });
+
+    $("btn-close-delete-dialog").addEventListener("click", () => {
+      $("dialog-delete-account").close();
+    });
+
+    $("delete-account-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      deleteAccountOnOperator();
+    });
+
     $("unlock-vault-form").addEventListener("submit", (ev) => {
       ev.preventDefault();
       unlockWithRecoveryPassphrase();
@@ -4288,6 +4397,19 @@
     // Header controls & notifications
     $("force-active-chk").addEventListener("change", () => {
       sendStatusFrame();
+      schedulePersistState(true);
+    });
+
+    $("report-presence-chk").addEventListener("change", () => {
+      sendStatusFrame();
+      schedulePersistState(true);
+    });
+
+    $("enable-pairing-poll-chk").addEventListener("change", () => {
+      if (wasmEngine) {
+        const status = wasmEngine.call({ op: "get_identity_status" });
+        syncPairingApproverListener(status.ok ? status : null, currentOperatorUrl());
+      }
       schedulePersistState(true);
     });
 

@@ -45,6 +45,14 @@
       <input type="checkbox" id="force-active-chk" checked />
       <span>Force Priority (Active Workstation)</span>
     </label>
+    <label class="checkbox-label popover-check" title="Include browser OS label and idle/last-input timestamp in status updates">
+      <input type="checkbox" id="report-presence-chk" checked />
+      <span>Share Activity Presence</span>
+    </label>
+    <label class="checkbox-label popover-check" title="Poll the operator for incoming device pairing requests from other workstations">
+      <input type="checkbox" id="enable-pairing-poll-chk" checked />
+      <span>Listen for Device Pairing Requests</span>
+    </label>
     <div class="popover-status-grid">
       <span class="muted">WASM Engine</span>
       <span id="settings-wasm-status" class="mono-sm">Initializing...</span>
@@ -219,6 +227,7 @@
 
         <div id="sign-out-row" class="row mt-0 mb-12 hidden">
           <button id="btn-sign-out" type="button" class="btn btn-sm btn-danger hidden">Sign Out &amp; Wipe Local Data</button>
+          <button id="btn-delete-account" type="button" class="btn btn-sm btn-danger hidden">Delete Account...</button>
         </div>
 
         <div id="enroll-progress-box" class="subpanel hidden mt-0 mb-12" aria-live="polite">
@@ -534,6 +543,24 @@
       <div class="row row-end mt-12">
         <button id="btn-close-reset-dialog" type="button" class="btn">Cancel</button>
         <button id="btn-confirm-reset-root-key" type="submit" class="btn btn-danger">Replace Root Key</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Confirm Permanent Account Deletion -->
+  <dialog id="dialog-delete-account" aria-labelledby="dialog-delete-account-title">
+    <h2 id="dialog-delete-account-title">Permanently Delete Sshcast Account?</h2>
+    <p class="muted">
+      This permanently deletes your account record, recovery vault, pending pairing requests, and OAuth sessions from the Operator, then wipes local keys and data from this browser.
+      Existing UserCerts expire naturally within up to 7 days; encrypted backups roll off within 30 days. For suspended accounts, contact <code>privacy@sshcast.net</code>.
+    </p>
+    <form id="delete-account-form">
+      <label for="delete-confirm-input">Type <code>DELETE</code> to confirm</label>
+      <input type="text" id="delete-confirm-input" autocomplete="off" placeholder="DELETE" />
+      <div id="delete-dialog-status" class="status-text"></div>
+      <div class="row row-end mt-12">
+        <button id="btn-close-delete-dialog" type="button" class="btn">Cancel</button>
+        <button id="btn-confirm-delete-account" type="submit" class="btn btn-danger">Delete Account</button>
       </div>
     </form>
   </dialog>
